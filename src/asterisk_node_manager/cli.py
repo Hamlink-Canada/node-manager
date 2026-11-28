@@ -88,9 +88,12 @@ def main() -> int:
         _require_root()
         from .generate import render_database
         from .writer import _replace_files
-        _replace_files(settings.asterisk_directory, render_database(
-            settings.database, network_profiles_enabled=settings.network_profiles_enabled,
-            default_network=settings.default_network))
+        # Keep rendering and publication ordered with database mutations so an
+        # older snapshot cannot overwrite configuration generated from newer data.
+        with database_write_lock(settings.database):
+            _replace_files(settings.asterisk_directory, render_database(
+                settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+                default_network=settings.default_network))
         print(f"Generated Asterisk configuration in {settings.asterisk_directory}")
         return 0
     if args.command == "backup":
@@ -111,48 +114,49 @@ def main() -> int:
             print(f"Not a valid Asterisk Node Manager backup: {args.path}", file=sys.stderr)
             return 2
         settings.database.parent.mkdir(parents=True, exist_ok=True)
-        previous = sqlite_snapshot(settings.database) if settings.database.exists() else None
-        fd, temp_name = tempfile.mkstemp(prefix=".node-manager-restore-", suffix=".sqlite3",
-                                         dir=settings.database.parent)
-        os.close(fd)
-        restored = Path(temp_name)
-        try:
-            with sqlite3.connect(args.path) as source, sqlite3.connect(restored) as target:
-                source.backup(target)
-            if previous is not None:
-                current_stat = settings.database.stat()
-                try:
-                    os.chown(restored, current_stat.st_uid, current_stat.st_gid)
-                except PermissionError:
-                    pass
+        with database_write_lock(settings.database):
+            previous = sqlite_snapshot(settings.database) if settings.database.exists() else None
+            fd, temp_name = tempfile.mkstemp(prefix=".node-manager-restore-", suffix=".sqlite3",
+                                             dir=settings.database.parent)
+            os.close(fd)
+            restored = Path(temp_name)
+            try:
+                with sqlite3.connect(args.path) as source, sqlite3.connect(restored) as target:
+                    source.backup(target)
+                if previous is not None:
+                    current_stat = settings.database.stat()
+                    try:
+                        os.chown(restored, current_stat.st_uid, current_stat.st_gid)
+                    except PermissionError:
+                        pass
+                    else:
+                        os.chmod(restored, current_stat.st_mode & 0o777)
                 else:
-                    os.chmod(restored, current_stat.st_mode & 0o777)
-            else:
-                try:
-                    database_uid = pwd.getpwnam("asterisk-node-manager").pw_uid
-                    database_gid = grp.getgrnam("asterisk-node-manager").gr_gid
-                except KeyError:
-                    os.chmod(restored, 0o640)
+                    try:
+                        database_uid = pwd.getpwnam("asterisk-node-manager").pw_uid
+                        database_gid = grp.getgrnam("asterisk-node-manager").gr_gid
+                    except KeyError:
+                        os.chmod(restored, 0o640)
+                    else:
+                        os.chown(restored, database_uid, database_gid)
+                        os.chmod(restored, 0o640)
+                os.replace(restored, settings.database)
+                upgrade_database(settings.database)
+                from .generate import render_database
+                from .writer import _replace_files
+                _replace_files(settings.asterisk_directory, render_database(
+                    settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+                    default_network=settings.default_network))
+            except Exception:
+                if previous is not None and previous.exists():
+                    os.replace(previous, settings.database)
                 else:
-                    os.chown(restored, database_uid, database_gid)
-                    os.chmod(restored, 0o640)
-            os.replace(restored, settings.database)
-            upgrade_database(settings.database)
-            from .generate import render_database
-            from .writer import _replace_files
-            _replace_files(settings.asterisk_directory, render_database(
-                settings.database, network_profiles_enabled=settings.network_profiles_enabled,
-                default_network=settings.default_network))
-        except Exception:
-            if previous is not None and previous.exists():
-                os.replace(previous, settings.database)
-            else:
-                settings.database.unlink(missing_ok=True)
-            raise
-        finally:
-            if previous is not None:
-                previous.unlink(missing_ok=True)
-            restored.unlink(missing_ok=True)
+                    settings.database.unlink(missing_ok=True)
+                raise
+            finally:
+                if previous is not None:
+                    previous.unlink(missing_ok=True)
+                restored.unlink(missing_ok=True)
         print(f"Database restored from {args.path} and configuration regenerated")
         return 0
     if args.command == "writers":

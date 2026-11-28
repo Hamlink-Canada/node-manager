@@ -6,6 +6,7 @@ from asterisk_node_manager.models import CustomValue, Node
 from asterisk_node_manager.generate import render_database
 from asterisk_node_manager.migrate import upgrade_database
 import sqlite3
+from contextlib import contextmanager
 
 
 def test_import_preview_does_not_create_database_or_change_files(tmp_path):
@@ -204,3 +205,41 @@ def test_restore_rejects_unrelated_sqlite_database_without_replacing_current(mon
     assert cli.main() == 2
     with sessions() as session:
         assert session.query(Node).filter_by(node_number=1234).one().name == "Existing node"
+
+
+def test_generate_holds_database_write_lock_through_render_and_publish(monkeypatch, tmp_path):
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    lock_held = False
+    rendered = []
+    published = []
+
+    @contextmanager
+    def write_lock(_database):
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield
+        finally:
+            lock_held = False
+
+    def render(database, **_kwargs):
+        assert lock_held
+        rendered.append(database)
+        return {"rpt.conf": b"[general]\n"}
+
+    def publish(directory, files):
+        assert lock_held
+        published.append((directory, files))
+
+    monkeypatch.setattr(cli, "load_settings", lambda _path=None: settings)
+    monkeypatch.setattr(cli, "require_encryption_key", lambda _key: None)
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr(cli, "database_write_lock", write_lock)
+    monkeypatch.setattr("asterisk_node_manager.generate.render_database", render)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", publish)
+    monkeypatch.setattr("sys.argv", ["astnode", "generate"])
+
+    assert cli.main() == 0
+    assert rendered == [settings.database]
+    assert published == [(settings.asterisk_directory, {"rpt.conf": b"[general]\n"})]
+    assert not lock_held
