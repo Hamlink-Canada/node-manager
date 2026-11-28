@@ -22,25 +22,113 @@ from cryptography.fernet import Fernet
 config = Path("/etc/asterisk-node-manager/config.toml")
 text = config.read_text(encoding="utf-8")
 settings = tomllib.loads(text)
-if "encryption_key" in settings.get("security", {}):
+security_tables = [
+    (name, value) for name, value in settings.items() if name.casefold() == "security"
+]
+if any(not isinstance(table, dict) for _, table in security_tables):
+    raise SystemExit("The security setting must be a TOML table")
+if any(
+    any(name.casefold() == "encryption_key" for name in table)
+    for _, table in security_tables
+):
     raise SystemExit(0)
-key_line = f'encryption_key = "{Fernet.generate_key().decode("ascii")}"\n'
+security_name = security_tables[0][0] if security_tables else "security"
+encryption_key = Fernet.generate_key().decode("ascii")
+key_line = f'encryption_key = "{encryption_key}"\n'
 security = re.search(
-    r"(?m)^[ \t]*\[[ \t]*security[ \t]*\][ \t]*(?:\#[^\r\n]*)?(?:\r?\n|$)",
+    r"(?im)^[ \t]*\[[ \t]*security[ \t]*\][ \t]*(?:\#[^\r\n]*)?(?:\r?\n|$)",
     text,
 )
-if security:
+inline_security_pattern = re.compile(
+    r"(?im)^[ \t]*(?:security|\"security\"|'security')[ \t]*=[ \t]*\{",
+)
+inline_security = None
+for candidate in inline_security_pattern.finditer(text):
+    if not re.search(r"(?m)^[ \t]*\[", text[:candidate.start()]):
+        inline_security = candidate
+        break
+
+if inline_security:
+    opening_brace = inline_security.end() - 1
+    depth = 0
+    quote = None
+    escaped = False
+    comment = False
+    closing_brace = None
+    index = opening_brace
+    while index < len(text):
+        if comment:
+            if text[index] in "\r\n":
+                comment = False
+        elif quote:
+            if quote.startswith('"') and not quote.startswith('"""') and escaped:
+                escaped = False
+            elif quote == '"' and text[index] == "\\":
+                escaped = True
+            elif quote in ('"""', "'''") and text.startswith(quote, index):
+                quote = None
+                index += 2
+            elif len(quote) == 1 and text[index] == quote:
+                quote = None
+        elif text[index] in "\"'":
+            marker = text[index]
+            quote = marker * 3 if text.startswith(marker * 3, index) else marker
+            index += len(quote) - 1
+        elif text[index] == "#":
+            comment = True
+        elif text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                closing_brace = index
+                break
+        index += 1
+    if closing_brace is None:
+        raise SystemExit("Could not locate the end of the security inline table")
+    body = text[opening_brace + 1:closing_brace]
+    separator = "" if not body.strip() or body.rstrip().endswith(",") else ","
+    text = (
+        text[:closing_brace]
+        + separator
+        + (" " if body.strip() else "")
+        + key_line.rstrip("\n")
+        + text[closing_brace:]
+    )
+elif security:
     next_table = re.search(r"(?m)^[ \t]*\[", text[security.end():])
     insert_at = security.end() + next_table.start() if next_table else len(text)
     prefix = text[:insert_at]
     if prefix and not prefix.endswith(("\n", "\r")):
         prefix += "\n"
     text = prefix + key_line + text[insert_at:]
+elif security_tables:
+    first_table = re.search(r"(?m)^[ \t]*\[", text)
+    insert_at = first_table.start() if first_table else len(text)
+    prefix = text[:insert_at]
+    if prefix and not prefix.endswith(("\n", "\r")):
+        prefix += "\n"
+    text = (
+        prefix
+        + f'{security_name}.encryption_key = "{encryption_key}"\n'
+        + text[insert_at:]
+    )
 else:
     if text and not text.endswith("\n\n"):
         text += "\n" if text.endswith("\n") else "\n\n"
     text += "[security]\n" + key_line
 
+updated_settings = tomllib.loads(text)
+updated_security_tables = [
+    value
+    for name, value in updated_settings.items()
+    if name.casefold() == "security" and isinstance(value, dict)
+]
+if not any(
+    any(name.casefold() == "encryption_key" for name in table)
+    for table in updated_security_tables
+):
+    raise SystemExit("Could not add security.encryption_key to the configuration")
 with tempfile.NamedTemporaryFile(
     mode="w", encoding="utf-8", dir=config.parent, prefix=".config.toml.", delete=False
 ) as staged_file:
