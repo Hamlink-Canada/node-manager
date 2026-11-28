@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -182,6 +183,13 @@ class LiveTaskQueue:
                     "Device [1001] is assigned to device=unassigned card=-1"
                 )}
             return {"output": "Device [1002] is assigned to device=hw:3,0 card=3"}
+        if task.operation == "discover_device":
+            listing = self._mock(replace(task, operation="list_devices"))
+            match = re.search(rf"^Device\s*\[{task.node_number}\]\s+is assigned to device=([^\s]+)",
+                              listing["output"], re.MULTILINE)
+            if match is None or match.group(1) == "unassigned":
+                raise OperationError(f"Node {task.node_number} has no assigned {task.driver} device.")
+            return self._mock(replace(task, operation="read_settings", device=str(task.node_number)))
         if task.operation == "reload_driver":
             for key in list(self._demo_values):
                 if key[0] == task.driver:

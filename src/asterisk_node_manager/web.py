@@ -95,11 +95,15 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form) -
         if (other_settings and other_channel.startswith("SimpleUSB/" if driver == "simpleusb" else "Radio/")
                 and (other_settings.serial or other_settings.devstr)):
             active_candidates.append((other, other_settings))
-    serial_matches = [pair for pair in active_candidates
-                      if desired_serial and pair[1].serial == desired_serial]
-    own_serial_match = bool(current_settings and (node.rxchannel or "").startswith(current_prefix)
-                            and current_settings.serial == desired_serial)
-    use_serial = bool(desired_serial and len(serial_matches) + int(own_serial_match) == 1)
+    try:
+        inventory = json.loads(form.get("usb_inventory", "[]"))
+    except (TypeError, ValueError):
+        inventory = []
+    if not isinstance(inventory, list):
+        inventory = []
+    inventory_serials = [item.get("serial", "") for item in inventory
+                         if isinstance(item, dict) and isinstance(item.get("serial", ""), str)]
+    use_serial = bool(desired_serial and inventory_serials.count(desired_serial) == 1)
     owners = [other for other, other_settings in active_candidates
               if ((use_serial and other_settings.serial == desired_serial) or
                   (not use_serial and desired_id and other_settings.devstr == desired_id))]
@@ -137,11 +141,8 @@ def _usb_assignment_conflicts(db, node: Node, driver: str) -> list[int]:
         settings = getattr(other, settings_attr)
         if settings and (settings.devstr or settings.serial):
             active.append((other, settings))
-    serial_count = sum(1 for _, settings in active if own.serial and settings.serial == own.serial)
-    unique_serial = bool(own.serial and serial_count == 1)
     return [other.node_number for other, settings in active
-            if ((unique_serial and settings.serial == own.serial) or
-                (not unique_serial and own.devstr and settings.devstr == own.devstr))]
+            if own.devstr and settings.devstr == own.devstr]
 
 
 def _active_usb_assignments(db, driver: str) -> list[dict[str, str | int]]:
@@ -670,6 +671,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    advanced_groups=[group for group in groups if group["advanced"]],
                                    advanced_view=False, can_write=current_user() in writers(), errors={},
                                    usb_driver=selected_usb_driver,
+                                   usb_inventory="[]",
                                    usb_devstr=existing.get(f"{selected_usb_driver}_devstr", "") if selected_usb_driver else "",
                                    usb_serial=existing.get(f"{selected_usb_driver}_serial", "") if selected_usb_driver else "",
                                    usb_conflicts=assignment_conflicts.get(selected_usb_driver, []),
@@ -690,8 +692,9 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    advanced_view=request.form.get("advanced_view") == "yes",
                                    can_write=True, errors=errors,
                                    usb_driver=error_usb_driver,
-                                   usb_devstr=request.form.get(error_usb_prefix + "devstr", values.get(error_usb_prefix + "devstr", "")),
-                                   usb_serial=request.form.get(error_usb_prefix + "serial", values.get(error_usb_prefix + "serial", "")),
+                                   usb_inventory=request.form.get("usb_inventory", "[]"),
+                                   usb_devstr=request.form.get(error_usb_prefix + "devstr", existing.get(error_usb_prefix + "devstr", "")),
+                                   usb_serial=request.form.get(error_usb_prefix + "serial", existing.get(error_usb_prefix + "serial", "")),
                                    usb_conflicts=assignment_conflicts.get(error_usb_driver, []),
                                    usb_assignments=active_assignments.get(error_usb_driver, [])), 400
         with sessions.begin() as db:
@@ -1030,7 +1033,7 @@ def create_app(settings: Settings | None = None) -> Flask:
     @write_required
     def live_operation_catalog():
         return {"drivers": operation_names(),
-                "operations": ["list_devices", "read_settings", "read_signal", "set_value", "reload_driver"],
+                "operations": ["list_devices", "discover_device", "read_settings", "read_signal", "set_value", "reload_driver"],
                 "transmit_confirmation_required": {"usbradio": ["txvoice", "txtone"]}}
 
     @app.post("/api/live-operations")
@@ -1055,15 +1058,19 @@ def create_app(settings: Settings | None = None) -> Flask:
         if not isinstance(driver, str) or driver not in {"simpleusb", "usbradio"}:
             return jsonify(error="driver must be 'simpleusb' or 'usbradio'."), 400
         if not isinstance(operation, str) or operation not in {
-                "list_devices", "read_settings", "read_signal", "set_value", "reload_driver"}:
-            return jsonify(error="operation must be list_devices, read_settings, read_signal, set_value, or reload_driver."), 400
+                "list_devices", "discover_device", "read_settings", "read_signal", "set_value", "reload_driver"}:
+            return jsonify(error="operation must be list_devices, discover_device, read_settings, read_signal, set_value, or reload_driver."), 400
         node_number = payload.get("node_number")
         device = None
         if node_number is not None and (isinstance(node_number, bool)
                                         or not isinstance(node_number, int)
                                         or not 1000 <= node_number <= 2**63 - 1):
             return jsonify(error="node_number must be an integer from 1000 to 2^63 - 1."), 400
-        if operation not in {"list_devices", "reload_driver"}:
+        if operation == "discover_device":
+            if node_number is None:
+                return jsonify(error="node_number must be an integer from 1000 to 2^63 - 1."), 400
+            device = str(node_number)
+        elif operation not in {"list_devices", "reload_driver"}:
             if node_number is None:
                 return jsonify(error="node_number must be an integer from 1000 to 2^63 - 1."), 400
             with sessions() as db:

@@ -11,11 +11,13 @@ tuning settings. `POST /api/live-operations` accepts a JSON object:
 {"driver":"simpleusb","operation":"list_devices"}
 ```
 
-Supported operations are `list_devices`, `read_settings`, `read_signal`,
-`set_value`, and `reload_driver`. `list_devices` returns only the devices known to that loaded
-channel driver; it does not scan host USB devices. Read and set operations also
-require a configured `node_number`. The driver must match that node's
-`rxchannel`. Set requests include `setting` and integer `value`. USBRadio
+Supported operations are `list_devices`, `discover_device`, `read_settings`,
+`read_signal`, `set_value`, and `reload_driver`. `list_devices` returns only the
+devices known to that loaded channel driver; it does not scan host USB devices.
+`discover_device` reads identity details for a driver-reported Node Number, even
+if the node is not configured in this manager. `read_settings`, `read_signal`,
+and `set_value` require a configured `node_number`, and the driver must match
+that node's `rxchannel`. Set requests include `setting` and integer `value`. USBRadio
 `txvoice` and `txtone` requests must also include `"confirm_transmit": true`:
 those driver commands key the transmitter and send a 1 kHz test tone for about
 five seconds. The response is `202 Accepted` with a task ID. Poll

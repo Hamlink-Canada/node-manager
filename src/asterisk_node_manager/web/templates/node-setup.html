@@ -83,6 +83,7 @@
         <h3 class="h6">USB radio device</h3>
         <input type="hidden" name="usb_devstr" id="setup-usb-devstr" value="{{ values.usb_devstr }}">
         <input type="hidden" name="usb_serial" id="setup-usb-serial" value="{{ values.usb_serial }}">
+        <input type="hidden" name="usb_inventory" id="setup-usb-inventory" value="[]">
         <label class="form-label" for="setup-usb-device">Discovered device</label>
         <select class="form-select" id="setup-usb-device"><option value="">Unassigned</option></select>
         <div class="form-text" id="setup-usb-status">Choose from devices reported by the loaded Asterisk driver.</div>
@@ -140,8 +141,10 @@
   const usbConflict = document.getElementById('setup-usb-conflict');
   const usbMode = document.getElementById('setup-usb-mode');
   const usbAction = document.getElementById('setup-usb-action');
+  const usbInventory = document.getElementById('setup-usb-inventory');
   let usbDevices = [];
   let usbAssignments = {};
+  let refreshGeneration = 0;
   let current = 0;
 
   const profileNames = {
@@ -180,35 +183,43 @@
     return task.result || {};
   }
   async function refreshUsbDevices() {
+    const generation = ++refreshGeneration;
     const driver = interfaceSelect.value === 'SimpleUSB' ? 'simpleusb' : 'usbradio';
     usbAssignments = JSON.parse(usbPanel.dataset.assignments || '{}')[driver] || [];
-    usbDevices = []; usbDevstr.value = ''; usbSerial.value = ''; usbMode.value = ''; usbAction.value = '';
+    usbDevices = []; usbInventory.value = '[]'; usbDevstr.value = ''; usbSerial.value = ''; usbMode.value = ''; usbAction.value = '';
     usbConflict.hidden = true;
     usbSelect.disabled = true; usbStatus.textContent = 'Reading devices from Asterisk…';
     try {
       const list = await runUsb(driver, 'list_devices');
       const numbers = [...(list.output || '').matchAll(/Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)/g)]
         .filter((match) => match[2] !== 'unassigned').map((match) => Number(match[1]));
-      usbDevices = [];
+      const discovered = [];
       for (const number of numbers) {
         try {
-          const detail = await runUsb(driver, 'read_settings', number);
+          const detail = await runUsb(driver, 'discover_device', number);
           const output = detail.output || '';
           const devstr = output.match(/^Device String is (.+)$/im)?.[1]?.trim() || '';
           const serial = output.match(/^Device Serial is (.+)$/im)?.[1]?.trim() || '';
-          if (devstr) usbDevices.push({ node: number, devstr, serial });
+          if (devstr) discovered.push({ node: number, devstr, serial });
         } catch (_) { /* Device may be outside the manager's configured nodes. */ }
       }
+      if (generation !== refreshGeneration || driver !== (interfaceSelect.value === 'SimpleUSB' ? 'simpleusb' : 'usbradio')) return;
+      usbDevices = discovered;
+      usbInventory.value = JSON.stringify(usbDevices);
       usbSelect.replaceChildren(new Option('Unassigned', ''));
       usbDevices.forEach((device) => usbSelect.add(new Option(`Node ${device.node} · ${device.devstr}${device.serial ? ` · S/N ${device.serial}` : ''}`, String(device.node))));
       usbSelect.disabled = false;
       usbStatus.textContent = usbDevices.length ? `${usbDevices.length} assigned device(s) found.` : 'No assigned driver devices found.';
-    } catch (error) { usbSelect.replaceChildren(new Option('Discovery unavailable', '')); usbStatus.textContent = `${error.message} The node can still be created without an assignment.`; }
+    } catch (error) {
+      if (generation !== refreshGeneration) return;
+      usbSelect.replaceChildren(new Option('Discovery unavailable', '')); usbStatus.textContent = `${error.message} The node can still be created without an assignment.`;
+    }
   }
   usbSelect.addEventListener('change', () => {
     const selected = usbDevices.find((device) => String(device.node) === usbSelect.value);
     usbDevstr.value = selected?.devstr || ''; usbSerial.value = selected?.serial || '';
-    const serialOwners = selected?.serial ? usbAssignments.filter((item) => item.serial === selected.serial) : [];
+    const inventorySerialMatches = selected?.serial ? usbDevices.filter((item) => item.serial === selected.serial) : [];
+    const serialOwners = inventorySerialMatches.length === 1 ? usbAssignments.filter((item) => item.serial === selected.serial) : [];
     const ownerRow = serialOwners.length === 1 ? serialOwners[0] : usbAssignments.find((item) => item.devstr === selected?.devstr);
     const owner = ownerRow ? Number(ownerRow.node_number) : selected?.node;
     const currentNode = Number(document.getElementById('node-number').value || 0);
