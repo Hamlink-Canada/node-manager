@@ -22,7 +22,8 @@ from .asterisk_config import (expand_asterisk_inheritance, is_asterisk_include,
 from .migrate import upgrade_database, validate_database_backup
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node,
                      PeerMapping, SimpleUSBSettings, USBRadioSettings)
-from .peers import normalize_peer_mapping, refresh_dns_mappings_unlocked
+from .peers import (format_peer_endpoint, normalize_peer_mapping,
+                    refresh_dns_mappings_unlocked)
 from .configuration import (NODE_CONFIG_FIELDS, apply_interface_config_values,
                             apply_node_config_values, node_config_values, node_fields_for_file)
 from .structured_config import (parse_extension_rule, parse_module_directive,
@@ -206,7 +207,7 @@ def _manage_peers(args, settings) -> int:
         with session_factory(settings.database)() as db:
             mappings = db.query(PeerMapping).order_by(PeerMapping.node_id).all()
             for mapping in mappings:
-                endpoint = mapping.host + (f":{mapping.port}" if mapping.port else "")
+                endpoint = format_peer_endpoint(mapping.host, mapping.port)
                 current = mapping.resolved_address or "pending"
                 status = mapping.last_error or ("checked" if mapping.last_checked_at else "not checked")
                 print(f"{mapping.node_id}\t{endpoint}\t{current}\t{status}")
@@ -395,6 +396,9 @@ def _import_config(path: Path, commit: bool, settings) -> int:
                         and _node_number_from_section(section) is not None):
                     continue
                 for key, value in entries.items():
+                    if (item.name == "rpt.conf" and section == "nodes"
+                            and db.get(PeerMapping, key) is not None):
+                        continue
                     _set_config_value(db, item.name, section, key, value)
             structured_lines = {}
             if item.name in {"modules.conf", "extensions.conf"}:

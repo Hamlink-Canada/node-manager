@@ -45,6 +45,24 @@ def test_render_peer_entry_formats_ipv4_ipv6_and_optional_port():
     assert peers.render_peer_entry(PeerMapping(node_id="12347", host="waiting.example.net")) is None
 
 
+def test_render_peer_entry_omits_explicit_default_port():
+    mapping = PeerMapping(node_id="12345", host="radio.example.net", port=4569,
+                          resolved_address="2001:db8::5")
+    assert peers.render_peer_entry(mapping) == (
+        "12345 = radio@[2001:db8::5]/12345,NONE")
+
+
+@pytest.mark.parametrize(("host", "port", "expected"), [
+    ("2001:db8::5", 4570, "[2001:db8::5]:4570"),
+    ("2001:db8::5", 4569, "2001:db8::5"),
+    ("192.0.2.5", 4570, "192.0.2.5:4570"),
+    ("radio.example.net", 4570, "radio.example.net:4570"),
+    ("radio.example.net", None, "radio.example.net"),
+])
+def test_format_peer_endpoint(host, port, expected):
+    assert peers.format_peer_endpoint(host, port) == expected
+
+
 def test_refresh_dns_mappings_updates_changed_address_and_retains_last_good_on_error(
         database, monkeypatch):
     sessions = session_factory(database)

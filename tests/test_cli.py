@@ -50,6 +50,40 @@ def test_import_commit_maps_known_fields_and_regenerates(monkeypatch, tmp_path):
         sessions.kw["bind"].dispose()
 
 
+def test_import_skips_generated_entries_for_managed_peers(monkeypatch, tmp_path):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / "rpt.conf").write_text(
+        "[nodes]\n12345 = radio@192.0.2.50/12345,NONE\n"
+        "23456 = radio@192.0.2.60/23456,NONE\n"
+    )
+    settings = Settings(database=tmp_path / "manager.sqlite3",
+                        asterisk_directory=tmp_path / "asterisk")
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as session:
+        session.add(PeerMapping(node_id="12345", host="peer.example.net",
+                                resolved_address="192.0.2.70"))
+    sessions.kw["bind"].dispose()
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *args: None)
+
+    assert cli._import_config(source, True, settings) == 0
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as session:
+            assert session.query(CustomValue).filter_by(
+                file_name="rpt.conf", section="nodes", key="12345").one_or_none() is None
+            assert session.query(CustomValue).filter_by(
+                file_name="rpt.conf", section="nodes", key="23456").one_or_none() is not None
+            session.delete(session.get(PeerMapping, "12345"))
+        rendered = render_database(settings.database)["rpt.conf"].decode()
+        assert "192.0.2.50" not in rendered
+        assert "192.0.2.60" in rendered
+    finally:
+        sessions.kw["bind"].dispose()
+
+
 def test_import_node_overrides_compare_against_incoming_template_defaults(monkeypatch, tmp_path):
     source = tmp_path / "existing"
     source.mkdir()

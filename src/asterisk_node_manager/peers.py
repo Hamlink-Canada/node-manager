@@ -68,6 +68,18 @@ def resolve_hostname(hostname: str) -> str:
     raise OSError("DNS lookup returned no usable IPv4 or IPv6 address")
 
 
+def format_peer_endpoint(host: str, port: int | None = None) -> str:
+    """Format a peer endpoint, omitting the default IAX port when supplied."""
+    if port in (None, 4569):
+        return host
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return f"{host}:{port}"
+    formatted_host = f"[{address.compressed}]" if address.version == 6 else address.compressed
+    return f"{formatted_host}:{port}"
+
+
 def refresh_dns_mappings_unlocked(database: str | Path) -> set[str]:
     """Refresh DNS mappings when the caller already holds the database write lock."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -146,5 +158,5 @@ def render_peer_entry(mapping: PeerMapping) -> str | None:
     except ValueError:
         return None
     host = f"[{parsed.compressed}]" if parsed.version == 6 else parsed.compressed
-    port = f":{mapping.port}" if mapping.port is not None else ""
+    port = f":{mapping.port}" if mapping.port not in (None, 4569) else ""
     return f"{mapping.node_id} = radio@{host}{port}/{mapping.node_id},NONE"
