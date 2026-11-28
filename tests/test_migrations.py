@@ -62,6 +62,21 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
     engine.dispose()
 
 
+def test_initial_migration_downgrade_drops_peer_mappings_and_can_upgrade_again(tmp_path):
+    database = tmp_path / "roundtrip.sqlite3"
+    config = _alembic_config(database)
+    command.upgrade(config, "head")
+    command.downgrade(config, "base")
+    engine = create_engine(f"sqlite:///{database}")
+    assert "peer_mappings" not in inspect(engine).get_table_names()
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(f"sqlite:///{database}")
+    assert "peer_mappings" in inspect(engine).get_table_names()
+    engine.dispose()
+
+
 def test_fresh_database_seeds_declared_configuration_defaults(tmp_path):
     database = tmp_path / "seeded.sqlite3"
     upgrade_database(database)

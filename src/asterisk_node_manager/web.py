@@ -42,7 +42,8 @@ from .migrate import upgrade_database
 from .demo import DEMO_USERNAME, initialize_demo
 from .networks import (NETWORK_DEFAULTS, NETWORK_FIELD_DEFINITIONS, load_network_profiles,
                        network_fields, network_overrides, parse_network_profile)
-from .peers import normalize_peer_mapping, refresh_dns_mappings_unlocked
+from .peers import (normalize_peer_mapping, refresh_dns_mappings,
+                    refresh_dns_mappings_unlocked)
 from . import __version__
 from .live_operations.base import AsteriskSocket, OperationError
 from .live_operations.queries import QUERY_COMMANDS, query_demo_asterisk
@@ -998,15 +999,14 @@ def _peer_dns_refresh_worker(settings: Settings, stopping: threading.Event) -> N
     pending: set[str] = set()
     while not stopping.is_set():
         try:
-            with database_write_lock(settings.database):
-                pending.update(refresh_dns_mappings_unlocked(settings.database))
-                if pending:
-                    _request_generation(settings)
-                    # Do not reload Asterisk here. Revisit automatic reload and its
-                    # permission boundary when ADR 0016 is implemented.
-                    logger.info("Published peer DNS changes for Node IDs: %s",
-                                ", ".join(sorted(pending)))
-                    pending.clear()
+            pending.update(refresh_dns_mappings(settings.database))
+            if pending:
+                _request_generation(settings)
+                # Do not reload Asterisk here. Revisit automatic reload and its
+                # permission boundary when ADR 0016 is implemented.
+                logger.info("Published peer DNS changes for Node IDs: %s",
+                            ", ".join(sorted(pending)))
+                pending.clear()
         except Exception:
             logger.exception("Peer DNS refresh failed")
         if stopping.wait(settings.dns_refresh_interval):
@@ -1174,6 +1174,8 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
         for row in db.scalars(select(CustomLine).where(
             CustomLine.file_name == filename, CustomLine.is_default.is_(True)))
         if row.content.strip())
+    managed_peer_ids = ({node_id for node_id in db.scalars(select(PeerMapping.node_id)).all()}
+                        if filename == "rpt.conf" else set())
     db.query(CustomValue).filter_by(file_name=filename).delete()
     db.query(CustomLine).filter_by(file_name=filename, is_default=False).delete()
     sections_with_codec_directives = {
@@ -1207,6 +1209,13 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
                 continue
             for key, value in entries.items():
                 previous = prior_values.get((section, key))
+                if section == "nodes" and key in managed_peer_ids:
+                    # The rendered peer line is owned by PeerMapping. Keep any
+                    # pre-existing manual fallback, but never persist the rendered
+                    # managed value as an independent custom entry.
+                    if isinstance(previous, CustomValue):
+                        _set_custom_value(db, filename, section, key, previous.value)
+                    continue
                 if value == SECRET_VALUE and previous is not None and previous.secret:
                     value = previous.value
                 _set_custom_value(db, filename, section, key, value)

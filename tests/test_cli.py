@@ -2,8 +2,9 @@ from asterisk_node_manager import cli
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import session_factory
 from asterisk_node_manager.configuration import node_config_values
-from asterisk_node_manager.models import CustomValue, Node
+from asterisk_node_manager.models import CustomValue, Node, PeerMapping
 from asterisk_node_manager.generate import render_database
+import pytest
 from asterisk_node_manager.migrate import upgrade_database
 import sqlite3
 from contextlib import contextmanager
@@ -243,3 +244,27 @@ def test_generate_holds_database_write_lock_through_render_and_publish(monkeypat
     assert rendered == [settings.database]
     assert published == [(settings.asterisk_directory, {"rpt.conf": b"[general]\n"})]
     assert not lock_held
+
+
+def test_peer_mapping_change_rolls_back_when_configuration_publish_fails(monkeypatch, tmp_path):
+    settings = Settings(database=tmp_path / "manager.sqlite3",
+                        asterisk_directory=tmp_path / "asterisk")
+    upgrade_database(settings.database)
+    monkeypatch.setattr(cli, "load_settings", lambda _path=None: settings)
+    monkeypatch.setattr(cli, "require_encryption_key", lambda _key: None)
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("sys.argv", ["astnode", "peers", "add", "12345", "192.0.2.25"])
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files",
+                        lambda *_args: (_ for _ in ()).throw(OSError("disk unavailable")))
+
+    with pytest.raises(OSError, match="disk unavailable"):
+        cli.main()
+    sessions = session_factory(settings.database)
+    with sessions() as db:
+        assert db.get(PeerMapping, "12345") is None
+
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *_args: None)
+    assert cli.main() == 0
+    with sessions() as db:
+        assert db.get(PeerMapping, "12345").resolved_address == "192.0.2.25"
+    sessions.kw["bind"].dispose()

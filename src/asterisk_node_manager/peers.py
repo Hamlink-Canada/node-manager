@@ -96,9 +96,41 @@ def refresh_dns_mappings_unlocked(database: str | Path) -> set[str]:
 
 
 def refresh_dns_mappings(database: str | Path) -> set[str]:
-    """Refresh DNS mappings under the interprocess database write lock."""
+    """Resolve DNS without the write lock, then apply results for unchanged hosts."""
+    with session_factory(database)() as session:
+        snapshot = [(mapping.node_id, mapping.host)
+                    for mapping in session.scalars(select(PeerMapping).order_by(
+                        PeerMapping.node_id)).all() if mapping.is_dns]
+
+    results = []
+    for node_id, host in snapshot:
+        try:
+            results.append((node_id, host, resolve_hostname(host), None))
+        except (OSError, socket.gaierror) as error:
+            message = str(error)[:1000] or error.__class__.__name__
+            results.append((node_id, host, None, message))
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    changed: set[str] = set()
     with database_write_lock(database):
-        return refresh_dns_mappings_unlocked(database)
+        with session_factory(database).begin() as session:
+            for node_id, host, address, error in results:
+                mapping = session.get(PeerMapping, node_id)
+                if mapping is None or mapping.host != host or not mapping.is_dns:
+                    continue
+                mapping.last_checked_at = now
+                if error is not None:
+                    if mapping.last_error != error:
+                        logger.warning("DNS refresh failed for peer Node ID %s (%s): %s",
+                                       node_id, host, error)
+                    mapping.last_error = error
+                    continue
+                mapping.last_error = None
+                mapping.last_success_at = now
+                if mapping.resolved_address != address:
+                    mapping.resolved_address = address
+                    changed.add(node_id)
+    return changed
 
 
 def render_peer_entry(mapping: PeerMapping) -> str | None:

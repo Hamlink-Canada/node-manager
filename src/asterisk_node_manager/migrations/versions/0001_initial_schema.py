@@ -275,6 +275,7 @@ def downgrade() -> None:
     op.drop_table("usbradio_settings")
     op.drop_table("simpleusb_settings")
     op.drop_table("nodes")
+    op.drop_table("peer_mappings")
     op.drop_table("generated_files")
     op.drop_table("custom_values")
     op.drop_table("extension_rules")

@@ -15,7 +15,8 @@ from pathlib import Path
 
 from .config import load_settings
 from .encryption import require_encryption_key
-from .database import database_write_lock, session_factory, sqlite_snapshot
+from .database import (database_write_lock, restore_sqlite_snapshot, session_factory,
+                       sqlite_snapshot)
 from .asterisk_config import (expand_asterisk_inheritance, is_asterisk_include,
                               is_secret_key, parse_config)
 from .migrate import upgrade_database, validate_database_backup
@@ -232,41 +233,50 @@ def _manage_peers(args, settings) -> int:
     # Hold the same lock from mutation through publication so concurrent CLI
     # operations cannot publish an older snapshot after a newer one.
     with database_write_lock(settings.database):
-        if args.peer_action == "delete":
-            node_id = args.node_id
-            with session_factory(settings.database).begin() as db:
-                mapping = db.get(PeerMapping, node_id)
-                if mapping is None:
-                    print(f"No peer mapping for Node ID {node_id}", file=sys.stderr)
-                    return 2
-                db.delete(mapping)
-        else:
-            with session_factory(settings.database).begin() as db:
-                mapping = db.get(PeerMapping, old_node_id) if old_node_id else None
-                if old_node_id and mapping is None:
-                    print(f"No peer mapping for Node ID {old_node_id}", file=sys.stderr)
-                    return 2
-                existing = db.get(PeerMapping, node_id)
-                if existing is not None and existing is not mapping:
-                    print(f"Node ID {node_id} already has a peer mapping", file=sys.stderr)
-                    return 2
-                if mapping is None:
-                    mapping = PeerMapping(node_id=node_id, host=host, port=port,
-                                          resolved_address=resolved_address)
-                    db.add(mapping)
-                else:
-                    host_changed = mapping.host != host
-                    mapping.node_id, mapping.host, mapping.port = node_id, host, port
-                    if host_changed:
-                        mapping.resolved_address = resolved_address
-                        mapping.last_checked_at = None
-                        mapping.last_success_at = None
-                        mapping.last_error = None
-        if args.peer_action != "delete" and resolved_address is None:
-            refresh_dns_mappings_unlocked(settings.database)
-        _replace_files(settings.asterisk_directory, render_database(
-            settings.database, network_profiles_enabled=settings.network_profiles_enabled,
-            default_network=settings.default_network))
+        snapshot = sqlite_snapshot(settings.database)
+        try:
+            if args.peer_action == "delete":
+                node_id = args.node_id
+                with session_factory(settings.database).begin() as db:
+                    mapping = db.get(PeerMapping, node_id)
+                    if mapping is None:
+                        print(f"No peer mapping for Node ID {node_id}", file=sys.stderr)
+                        return 2
+                    db.delete(mapping)
+            else:
+                with session_factory(settings.database).begin() as db:
+                    mapping = db.get(PeerMapping, old_node_id) if old_node_id else None
+                    if old_node_id and mapping is None:
+                        print(f"No peer mapping for Node ID {old_node_id}", file=sys.stderr)
+                        return 2
+                    existing = db.get(PeerMapping, node_id)
+                    if existing is not None and existing is not mapping:
+                        print(f"Node ID {node_id} already has a peer mapping", file=sys.stderr)
+                        return 2
+                    if mapping is None:
+                        mapping = PeerMapping(node_id=node_id, host=host, port=port,
+                                              resolved_address=resolved_address)
+                        db.add(mapping)
+                    else:
+                        host_changed = mapping.host != host
+                        mapping.node_id, mapping.host, mapping.port = node_id, host, port
+                        if host_changed:
+                            mapping.resolved_address = resolved_address
+                            mapping.last_checked_at = None
+                            mapping.last_success_at = None
+                            mapping.last_error = None
+            if args.peer_action != "delete" and resolved_address is None:
+                refresh_dns_mappings_unlocked(settings.database)
+            _replace_files(settings.asterisk_directory, render_database(
+                settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+                default_network=settings.default_network))
+        except Exception:
+            restore_sqlite_snapshot(settings.database, snapshot)
+            snapshot = None
+            raise
+        finally:
+            if snapshot is not None:
+                snapshot.unlink(missing_ok=True)
     print(f"Peer mappings updated; configuration generated in {settings.asterisk_directory}")
     return 0
 

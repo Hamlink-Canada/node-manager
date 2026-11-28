@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from contextlib import contextmanager
 
 import pytest
 
@@ -70,4 +71,54 @@ def test_refresh_dns_mappings_updates_changed_address_and_retains_last_good_on_e
         assert failed.resolved_address == "192.0.2.2"
         assert failed.last_error == "resolver unavailable"
         assert failed.last_checked_at is not None
+    sessions.kw["bind"].dispose()
+
+
+def test_refresh_dns_resolves_outside_write_lock(database, monkeypatch):
+    sessions = session_factory(database)
+    with sessions.begin() as session:
+        session.add(PeerMapping(node_id="12345", host="radio.example.net",
+                                resolved_address="192.0.2.1"))
+    locked = False
+
+    @contextmanager
+    def write_lock(_database):
+        nonlocal locked
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    def resolve(_host):
+        assert not locked
+        return "192.0.2.2"
+
+    monkeypatch.setattr(peers, "database_write_lock", write_lock)
+    monkeypatch.setattr(peers, "resolve_hostname", resolve)
+    assert peers.refresh_dns_mappings(database) == {"12345"}
+    with sessions() as session:
+        assert session.get(PeerMapping, "12345").resolved_address == "192.0.2.2"
+    sessions.kw["bind"].dispose()
+
+
+def test_refresh_dns_discards_result_if_host_changed_during_lookup(database, monkeypatch):
+    sessions = session_factory(database)
+    with sessions.begin() as session:
+        session.add(PeerMapping(node_id="12345", host="old.example.net",
+                                resolved_address="192.0.2.1"))
+
+    def resolve(_host):
+        with sessions.begin() as session:
+            mapping = session.get(PeerMapping, "12345")
+            mapping.host = "new.example.net"
+            mapping.resolved_address = None
+        return "192.0.2.2"
+
+    monkeypatch.setattr(peers, "resolve_hostname", resolve)
+    assert peers.refresh_dns_mappings(database) == set()
+    with sessions() as session:
+        mapping = session.get(PeerMapping, "12345")
+        assert mapping.host == "new.example.net"
+        assert mapping.resolved_address is None
     sessions.kw["bind"].dispose()
