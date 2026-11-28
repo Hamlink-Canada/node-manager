@@ -31,6 +31,9 @@ DEFAULTS = {
         "profiles_enabled": False,
         "default_network": "allstarlink",
     },
+    "peers": {
+        "dns_refresh_interval": 300,
+    },
     "security": {
         "encryption_key": None,
     },
@@ -54,6 +57,7 @@ class Settings:
     demo_output_directory: Path = Path(DEFAULTS["paths"]["demo_output_directory"])
     network_profiles_enabled: bool = DEFAULTS["networks"]["profiles_enabled"]
     default_network: str = DEFAULTS["networks"]["default_network"]
+    dns_refresh_interval: int = DEFAULTS["peers"]["dns_refresh_interval"]
     encryption_key: str | None = None
 
 
@@ -82,6 +86,15 @@ def load_settings(path: str | Path | None = None) -> Settings:
     demo_mode = _as_bool(settings.WEB.DEMO_MODE, "web.demo_mode")
     network_profiles_enabled = _as_bool(settings.NETWORKS.PROFILES_ENABLED,
                                         "networks.profiles_enabled")
+    refresh_interval_value = settings.PEERS.DNS_REFRESH_INTERVAL
+    if isinstance(refresh_interval_value, bool) or not isinstance(refresh_interval_value, (int, str)):
+        raise TypeError("peers.dns_refresh_interval must be a positive integer number of seconds")
+    try:
+        dns_refresh_interval = int(refresh_interval_value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("peers.dns_refresh_interval must be a positive integer number of seconds") from error
+    if dns_refresh_interval < 1:
+        raise ValueError("peers.dns_refresh_interval must be a positive integer number of seconds")
     default_network_value = settings.NETWORKS.DEFAULT_NETWORK
     if not isinstance(default_network_value, str):
         raise TypeError("networks.default_network must be a profile key string")
@@ -130,6 +143,7 @@ def load_settings(path: str | Path | None = None) -> Settings:
                                      "paths.demo_output_directory"),
         network_profiles_enabled=network_profiles_enabled,
         default_network=default_network,
+        dns_refresh_interval=dns_refresh_interval,
         encryption_key=encryption_key,
     )
 

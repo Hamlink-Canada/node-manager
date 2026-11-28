@@ -20,7 +20,8 @@ from .asterisk_config import (expand_asterisk_inheritance, is_asterisk_include,
                               is_secret_key, parse_config)
 from .migrate import upgrade_database, validate_database_backup
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node,
-                     SimpleUSBSettings, USBRadioSettings)
+                     PeerMapping, SimpleUSBSettings, USBRadioSettings)
+from .peers import normalize_peer_mapping, refresh_dns_mappings
 from .configuration import (NODE_CONFIG_FIELDS, apply_interface_config_values,
                             apply_node_config_values, node_config_values, node_fields_for_file)
 from .structured_config import (parse_extension_rule, parse_module_directive,
@@ -44,6 +45,20 @@ def _parser() -> argparse.ArgumentParser:
     writers = commands.add_parser("writers", help="Manage users who may change configuration through the web app")
     writers.add_argument("action", choices=("list", "add", "remove"))
     writers.add_argument("username", nargs="?")
+    peers = commands.add_parser("peers", help="Manage registration Node ID peer mappings")
+    peer_actions = peers.add_subparsers(dest="peer_action", required=True)
+    peer_actions.add_parser("list", help="List peer mappings")
+    peer_add = peer_actions.add_parser("add", help="Add a peer mapping")
+    peer_add.add_argument("node_id")
+    peer_add.add_argument("host")
+    peer_add.add_argument("--port", type=int)
+    peer_set = peer_actions.add_parser("set", help="Update a peer mapping")
+    peer_set.add_argument("existing_node_id")
+    peer_set.add_argument("node_id")
+    peer_set.add_argument("host")
+    peer_set.add_argument("--port", type=int)
+    peer_delete = peer_actions.add_parser("delete", help="Delete a peer mapping")
+    peer_delete.add_argument("node_id")
     return parser
 
 
@@ -65,7 +80,10 @@ def main() -> int:
             with session_factory(settings.database)() as session:
                 print(f"Nodes: {session.query(Node).count()}")
                 print(f"Networks: {session.query(Network).count()}")
+                print(f"Peer mappings: {session.query(PeerMapping).count()}")
         return 0
+    if args.command == "peers":
+        return _manage_peers(args, settings)
     if args.command == "generate":
         _require_root()
         from .generate import render_database
@@ -173,6 +191,75 @@ def main() -> int:
 def _require_root() -> None:
     if os.geteuid() != 0:
         raise SystemExit("This command requires root or sudo")
+
+
+def _manage_peers(args, settings) -> int:
+    if args.peer_action == "list":
+        if not Path(settings.database).exists():
+            print("Database is not initialized", file=sys.stderr)
+            return 2
+        with session_factory(settings.database)() as db:
+            mappings = db.query(PeerMapping).order_by(PeerMapping.node_id).all()
+            for mapping in mappings:
+                endpoint = mapping.host + (f":{mapping.port}" if mapping.port else "")
+                current = mapping.resolved_address or "pending"
+                status = mapping.last_error or ("checked" if mapping.last_checked_at else "not checked")
+                print(f"{mapping.node_id}\t{endpoint}\t{current}\t{status}")
+        return 0
+
+    _require_root()
+    upgrade_database(settings.database)
+    if args.peer_action == "delete":
+        node_id = args.node_id
+        with database_write_lock(settings.database), session_factory(settings.database).begin() as db:
+            mapping = db.get(PeerMapping, node_id)
+            if mapping is None:
+                print(f"No peer mapping for Node ID {node_id}", file=sys.stderr)
+                return 2
+            db.delete(mapping)
+    else:
+        if args.peer_action == "add":
+            old_node_id = None
+            node_id, raw_host, raw_port = args.node_id, args.host, args.port
+        else:
+            old_node_id = args.existing_node_id
+            node_id, raw_host, raw_port = args.node_id, args.host, args.port
+        try:
+            node_id, host, port, resolved_address = normalize_peer_mapping(
+                node_id, raw_host, raw_port)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+        with database_write_lock(settings.database), session_factory(settings.database).begin() as db:
+            mapping = db.get(PeerMapping, old_node_id) if old_node_id else None
+            if old_node_id and mapping is None:
+                print(f"No peer mapping for Node ID {old_node_id}", file=sys.stderr)
+                return 2
+            existing = db.get(PeerMapping, node_id)
+            if existing is not None and existing is not mapping:
+                print(f"Node ID {node_id} already has a peer mapping", file=sys.stderr)
+                return 2
+            if mapping is None:
+                mapping = PeerMapping(node_id=node_id, host=host, port=port,
+                                      resolved_address=resolved_address)
+                db.add(mapping)
+            else:
+                host_changed = mapping.host != host
+                mapping.node_id, mapping.host, mapping.port = node_id, host, port
+                if host_changed:
+                    mapping.resolved_address = resolved_address
+                    mapping.last_checked_at = None
+                    mapping.last_success_at = None
+                    mapping.last_error = None
+    if args.peer_action != "delete" and resolved_address is None:
+        refresh_dns_mappings(settings.database)
+    from .generate import render_database
+    from .writer import _replace_files
+    _replace_files(settings.asterisk_directory, render_database(
+        settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+        default_network=settings.default_network))
+    print(f"Peer mappings updated; configuration generated in {settings.asterisk_directory}")
+    return 0
 
 
 def _node_number_from_section(section: str) -> int | None:

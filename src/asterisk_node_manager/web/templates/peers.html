@@ -1,0 +1,34 @@
+{% extends "layout.html" %}
+{% block title %}Peer mappings · Asterisk Node Manager{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-4">
+  <div><p class="text-uppercase text-primary fw-semibold small mb-1">Node lookup</p><h1 class="h2 mb-1">Peer mappings</h1>
+    <p class="text-body-secondary mb-0">Map registration Node IDs to peer endpoints. DNS names are checked every {{ dns_refresh_interval }} seconds.</p></div>
+</div>
+{% if is_writer() %}
+<section class="card shadow-sm mb-4"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Add peer mapping</h2></div><div class="card-body">
+  <form method="post" action="{{ url_for('save_peer_mapping') }}" class="row g-3 align-items-end">
+    <input type="hidden" name="action" value="add">
+    <div class="col-md-3"><label class="form-label" for="new-node-id">Node ID</label><input class="form-control font-monospace" id="new-node-id" name="node_id" inputmode="numeric" pattern="[0-9]{4,}" minlength="4" required></div>
+    <div class="col-md-5"><label class="form-label" for="new-host">IP address or DNS hostname</label><input class="form-control font-monospace" id="new-host" name="host" placeholder="192.0.2.10 or node.example.net" required></div>
+    <div class="col-md-2"><label class="form-label" for="new-port">IAX port</label><input class="form-control" id="new-port" name="port" type="number" min="1" max="65535" placeholder="4569"></div>
+    <div class="col-md-2"><button class="btn btn-primary w-100" type="submit">Add mapping</button></div>
+    <div class="col-12 form-text">IPv6 literals are supported; enter the address without brackets. The default IAX port is 4569.</div>
+  </form>
+</div></section>
+{% endif %}
+<section class="card shadow-sm"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Configured mappings</h2></div>
+  {% if peer_mappings %}<div class="table-responsive"><table class="table table-hover align-middle mb-0">
+    <thead class="table-light"><tr><th>Node ID</th>{% if is_writer() %}<th>DNS name or IP</th><th>IAX port</th><th>Current address</th><th>DNS status</th><th class="text-end">Actions</th>{% else %}<th>Configured endpoint</th><th>Current address</th><th>Status</th>{% endif %}</tr></thead>
+    <tbody>{% for mapping in peer_mappings %}<tr>
+      {% if is_writer() %}<td><form id="peer-{{ loop.index }}" method="post" action="{{ url_for('save_peer_mapping') }}"><input type="hidden" name="action" value="update"><input type="hidden" name="existing_node_id" value="{{ mapping.node_id }}"></form><input form="peer-{{ loop.index }}" class="form-control form-control-sm font-monospace" name="node_id" value="{{ mapping.node_id }}" inputmode="numeric" pattern="[0-9]{4,}" minlength="4" required aria-label="Node ID"></td>
+      <td><input form="peer-{{ loop.index }}" class="form-control form-control-sm font-monospace" name="host" value="{{ mapping.host }}" required aria-label="IP address or DNS hostname"></td>
+      <td><input form="peer-{{ loop.index }}" class="form-control form-control-sm" name="port" type="number" min="1" max="65535" value="{{ mapping.port or '' }}" placeholder="4569" aria-label="IAX port"></td>
+      <td class="small text-body-secondary">{% if mapping.is_dns %}{{ mapping.resolved_address or 'Waiting for first DNS result' }}{% else %}Static address{% endif %}</td>
+      {% else %}<td class="font-monospace">{{ mapping.node_id }}</td><td class="font-monospace">{{ mapping.host }}{% if mapping.port %}:{{ mapping.port }}{% endif %}</td><td class="font-monospace">{{ mapping.resolved_address or '—' }}</td>{% endif %}
+      {% if is_writer() %}<td class="small">{% if mapping.is_dns %}{% if mapping.last_error %}<span class="text-danger">{{ mapping.last_error }}</span>{% elif mapping.last_success_at %}<span class="text-success">Resolved {{ mapping.last_success_at }} UTC</span>{% else %}<span class="text-body-secondary">Waiting for first check</span>{% endif %}<div class="text-body-secondary">Last checked: {{ mapping.last_checked_at or 'Never' }}{% if mapping.last_checked_at %} UTC{% endif %}</div>{% else %}<span class="text-body-secondary">Not polled</span>{% endif %}</td>
+      <td class="text-end"><div class="d-inline-flex gap-2"><button class="btn btn-sm btn-outline-primary" type="submit" form="peer-{{ loop.index }}">Save</button><form method="post" action="{{ url_for('save_peer_mapping') }}" onsubmit="return confirm('Remove this peer mapping?')"><input type="hidden" name="action" value="delete"><input type="hidden" name="existing_node_id" value="{{ mapping.node_id }}"><button class="btn btn-sm btn-outline-danger" type="submit">Remove</button></form></div></td>{% endif %}
+    </tr>{% endfor %}</tbody>
+  </table></div>{% else %}<div class="card-body text-body-secondary">No peer mappings are configured.</div>{% endif %}
+</section>
+{% endblock %}

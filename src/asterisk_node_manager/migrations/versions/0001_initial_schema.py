@@ -17,6 +17,18 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.create_table('peer_mappings',
+    sa.Column('node_id', sa.String(), nullable=False),
+    sa.Column('host', sa.String(length=253), nullable=False),
+    sa.Column('port', sa.Integer(), nullable=True),
+    sa.Column('resolved_address', sa.String(length=64), nullable=True),
+    sa.Column('last_checked_at', sa.DateTime(), nullable=True),
+    sa.Column('last_success_at', sa.DateTime(), nullable=True),
+    sa.Column('last_error', sa.Text(), nullable=True),
+    sa.CheckConstraint('length(node_id) >= 4 AND node_id NOT GLOB \'*[^0-9]*\'', name='ck_peer_mappings_node_id_digits'),
+    sa.CheckConstraint('port IS NULL OR (port >= 1 AND port <= 65535)', name='ck_peer_mappings_port'),
+    sa.PrimaryKeyConstraint('node_id')
+    )
     op.create_table('changes',
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('actor', sa.String(length=200), nullable=False),
