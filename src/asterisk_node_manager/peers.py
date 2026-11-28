@@ -68,32 +68,37 @@ def resolve_hostname(hostname: str) -> str:
     raise OSError("DNS lookup returned no usable IPv4 or IPv6 address")
 
 
-def refresh_dns_mappings(database: str | Path) -> set[str]:
-    """Refresh DNS mappings and return Node IDs whose resolved address changed."""
+def refresh_dns_mappings_unlocked(database: str | Path) -> set[str]:
+    """Refresh DNS mappings when the caller already holds the database write lock."""
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     changed: set[str] = set()
-    with database_write_lock(database):
-        with session_factory(database).begin() as session:
-            mappings = session.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
-            for mapping in mappings:
-                if not mapping.is_dns:
-                    continue
-                mapping.last_checked_at = now
-                try:
-                    address = resolve_hostname(mapping.host)
-                except (OSError, socket.gaierror) as error:
-                    message = str(error)[:1000] or error.__class__.__name__
-                    if mapping.last_error != message:
-                        logger.warning("DNS refresh failed for peer Node ID %s (%s): %s",
-                                       mapping.node_id, mapping.host, message)
-                    mapping.last_error = message
-                    continue
-                mapping.last_error = None
-                mapping.last_success_at = now
-                if mapping.resolved_address != address:
-                    mapping.resolved_address = address
-                    changed.add(mapping.node_id)
+    with session_factory(database).begin() as session:
+        mappings = session.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
+        for mapping in mappings:
+            if not mapping.is_dns:
+                continue
+            mapping.last_checked_at = now
+            try:
+                address = resolve_hostname(mapping.host)
+            except (OSError, socket.gaierror) as error:
+                message = str(error)[:1000] or error.__class__.__name__
+                if mapping.last_error != message:
+                    logger.warning("DNS refresh failed for peer Node ID %s (%s): %s",
+                                   mapping.node_id, mapping.host, message)
+                mapping.last_error = message
+                continue
+            mapping.last_error = None
+            mapping.last_success_at = now
+            if mapping.resolved_address != address:
+                mapping.resolved_address = address
+                changed.add(mapping.node_id)
     return changed
+
+
+def refresh_dns_mappings(database: str | Path) -> set[str]:
+    """Refresh DNS mappings under the interprocess database write lock."""
+    with database_write_lock(database):
+        return refresh_dns_mappings_unlocked(database)
 
 
 def render_peer_entry(mapping: PeerMapping) -> str | None:

@@ -42,7 +42,7 @@ from .migrate import upgrade_database
 from .demo import DEMO_USERNAME, initialize_demo
 from .networks import (NETWORK_DEFAULTS, NETWORK_FIELD_DEFINITIONS, load_network_profiles,
                        network_fields, network_overrides, parse_network_profile)
-from .peers import normalize_peer_mapping, refresh_dns_mappings
+from .peers import normalize_peer_mapping, refresh_dns_mappings_unlocked
 from . import __version__
 from .live_operations.base import AsteriskSocket, OperationError
 from .live_operations.queries import QUERY_COMMANDS, query_demo_asterisk
@@ -368,7 +368,8 @@ def create_app(settings: Settings | None = None) -> Flask:
         dispose_database_engine(settings.database)
         if resolved_address is None:
             try:
-                refresh_dns_mappings(settings.database)
+                # This request already holds the database write lock.
+                refresh_dns_mappings_unlocked(settings.database)
             except OSError:
                 logger.exception("Could not perform initial peer DNS refresh")
         _regenerate_or_503(settings)
@@ -994,15 +995,18 @@ def _request_generation(settings: Settings) -> None:
 
 def _peer_dns_refresh_worker(settings: Settings, stopping: threading.Event) -> None:
     """Refresh DNS-backed peer mappings and publish generated changes."""
+    pending: set[str] = set()
     while not stopping.is_set():
         try:
-            changed = refresh_dns_mappings(settings.database)
-            if changed:
-                _request_generation(settings)
-                # Do not reload Asterisk here. Revisit automatic reload and its
-                # permission boundary when ADR 0016 is implemented.
-                logger.info("Published peer DNS changes for Node IDs: %s",
-                            ", ".join(sorted(changed)))
+            with database_write_lock(settings.database):
+                pending.update(refresh_dns_mappings_unlocked(settings.database))
+                if pending:
+                    _request_generation(settings)
+                    # Do not reload Asterisk here. Revisit automatic reload and its
+                    # permission boundary when ADR 0016 is implemented.
+                    logger.info("Published peer DNS changes for Node IDs: %s",
+                                ", ".join(sorted(pending)))
+                    pending.clear()
         except Exception:
             logger.exception("Peer DNS refresh failed")
         if stopping.wait(settings.dns_refresh_interval):

@@ -30,7 +30,7 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
     engine = create_engine(f"sqlite:///{database}")
     inspector = inspect(engine)
 
-    assert {"settings", "networks", "nodes", "simpleusb_settings", "usbradio_settings",
+    assert {"settings", "networks", "nodes", "peer_mappings", "simpleusb_settings", "usbradio_settings",
             "config_values", "custom_values", "custom_lines", "module_directives",
             "extension_rules", "changes", "generated_files"} <= set(
                 inspector.get_table_names())
