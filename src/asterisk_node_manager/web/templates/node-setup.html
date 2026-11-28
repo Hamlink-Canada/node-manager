@@ -186,7 +186,7 @@
     if (task.status !== 'succeeded') throw new Error(task.error || 'Device operation failed.');
     return { ...(task.result || {}), inventory_token: task.inventory_token || '' };
   }
-  async function refreshUsbDevices() {
+  async function refreshUsbDevices(forceCurrentOwner = false) {
     const generation = ++refreshGeneration;
     const driver = interfaceSelect.value === 'SimpleUSB' ? 'simpleusb' : 'usbradio';
     const preservedDevstr = usbDevstr.value;
@@ -213,7 +213,7 @@
         usbSelect.value = String(restored.node);
         usbDevstr.value = restored.devstr;
         usbSerial.value = restored.serial || preservedSerial;
-        updateUsbSelection(restored, preservedAction, preservedOwner);
+        updateUsbSelection(restored, preservedAction, preservedOwner, !forceCurrentOwner);
       }
       usbSelect.disabled = false;
       usbStatus.textContent = restored
@@ -221,12 +221,14 @@
         : (preservedDevstr || preservedSerial)
           ? `The saved device is not currently discoverable; its identity will be preserved.`
           : usbDevices.length ? `${usbDevices.length} assigned device(s) found.` : 'No assigned driver devices found.';
+      return { success: true, restored, devices: usbDevices, token: inventory.inventory_token };
     } catch (error) {
       if (generation !== refreshGeneration) return;
       usbSelect.replaceChildren(new Option('Discovery unavailable', '')); usbStatus.textContent = `${error.message} Any saved device identity is preserved.`;
+      return { success: false, restored: null, devices: [], token: '' };
     }
   }
-  function updateUsbSelection(selected, priorAction = '', priorOwner = '') {
+  function updateUsbSelection(selected, priorAction = '', priorOwner = '', preserveConfirmedOwner = true) {
     usbDevstr.value = selected?.devstr || ''; usbSerial.value = selected?.serial || '';
     const inventorySerialMatches = selected?.serial ? usbDevices.filter((item) => item.serial === selected.serial) : [];
     const serialOwners = inventorySerialMatches.length === 1 ? usbAssignments.filter((item) => item.serial === selected.serial) : [];
@@ -235,7 +237,8 @@
     const currentNode = Number(document.getElementById('node-number').value || 0);
     usbConflict.hidden = !selected || owner === currentNode;
     if (!usbConflict.hidden) {
-      usbOwner.value = ['move', 'swap'].includes(priorAction) && priorOwner ? priorOwner : String(owner);
+      usbOwner.value = preserveConfirmedOwner && ['move', 'swap'].includes(priorAction) && priorOwner
+        ? priorOwner : String(owner);
       usbMode.dataset.owner = String(owner);
       document.getElementById('setup-usb-conflict-text').textContent = `This device is currently assigned to Node ${owner}.`;
       usbMode.value = ['move', 'swap'].includes(priorAction) ? priorAction : '';
@@ -313,7 +316,58 @@
     refreshInterfaceChoice();
   });
   form.addEventListener('input', refreshReview);
-  form.addEventListener('submit', (event) => {
+  let submittingWithFreshInventory = false;
+  let refreshingForSubmit = false;
+  form.addEventListener('submit', async (event) => {
+    if (!submittingWithFreshInventory && !usbPanel.hidden && (usbDevstr.value || usbSerial.value)) {
+      event.preventDefault();
+      if (refreshingForSubmit) return;
+      refreshingForSubmit = true;
+      submit.disabled = true;
+      const previousDevstr = usbDevstr.value;
+      const previousSerial = usbSerial.value;
+      const previousIdentity = `${previousDevstr}\n${previousSerial}`;
+      const previousOwner = usbOwner.value;
+      const previousAction = usbAction.value;
+      const previousMode = usbMode.value;
+      try {
+        const refreshed = await refreshUsbDevices(true);
+        if (!refreshed?.success || !refreshed.token) {
+          usbStatus.textContent = 'Could not refresh the radio inventory. Retry discovery before creating this node.';
+          showStep(1);
+          return;
+        }
+        const selectedIsCurrent = refreshed.devices.some((device) =>
+          device.devstr === usbDevstr.value && (!usbSerial.value || !device.serial || device.serial === usbSerial.value));
+        if (!selectedIsCurrent) {
+          usbStatus.textContent = 'The selected radio is no longer discoverable. Choose a current device or clear the selection.';
+          showStep(1);
+          return;
+        }
+        const identityChanged = previousIdentity !== `${usbDevstr.value}\n${usbSerial.value}`;
+        const ownerChanged = previousOwner !== usbOwner.value;
+        if ((identityChanged || ownerChanged) && !window.confirm(
+          'The selected radio identity or its current owner changed during refresh. Continue with the refreshed selection?')) {
+          usbDevstr.value = previousDevstr;
+          usbSerial.value = previousSerial;
+          usbOwner.value = previousOwner;
+          usbAction.value = previousAction;
+          usbMode.value = previousMode;
+          return;
+        }
+        if (!usbPanel.hidden && !usbConflict.hidden && !usbMode.value) {
+          showStep(1); usbMode.focus(); usbMode.reportValidity(); return;
+        }
+        submittingWithFreshInventory = true;
+        submit.disabled = false;
+        form.requestSubmit(submit);
+      } finally {
+        submittingWithFreshInventory = false;
+        refreshingForSubmit = false;
+        submit.disabled = false;
+      }
+      return;
+    }
     if (!usbPanel.hidden && !usbConflict.hidden && !usbMode.value) {
       event.preventDefault(); showStep(1); usbMode.focus(); usbMode.reportValidity(); return;
     }

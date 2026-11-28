@@ -16,7 +16,7 @@ from asterisk_node_manager.migrate import upgrade_database
 from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, CustomValue, Network,
                                           Node, PeerMapping, Setting, SimpleUSBSettings,
                                           USBRadioSettings)
-from asterisk_node_manager.web import _demo_diagnostic, create_app
+from asterisk_node_manager.web import _apply_usb_assignment_change, _demo_diagnostic, create_app
 
 
 def _dispose(sessions, database):
@@ -40,6 +40,21 @@ def _network_profile(key, name, **overrides):
 def test_demo_diagnostics_use_registered_rpt_localnodes_command():
     assert "Node 1000" in _demo_diagnostic("rpt localnodes")
     assert "No demonstration output" in _demo_diagnostic("rpt show nodes")
+
+
+def test_unchanged_usb_assignment_with_missing_serial_does_not_need_inventory():
+    from types import SimpleNamespace
+
+    node = SimpleNamespace(
+        rxchannel="SimpleUSB/1000",
+        simpleusb_settings=SimpleNamespace(devstr="hw:2,0", serial=None),
+    )
+
+    _apply_usb_assignment_change(None, node, {
+        "rxchannel": "SimpleUSB/1000",
+        "simpleusb_devstr": "hw:2,0",
+        "simpleusb_serial": "",
+    }, {}, None)
 
 
 def test_live_operation_rejects_json_integer_conversion_limit_as_bad_request(tmp_path):

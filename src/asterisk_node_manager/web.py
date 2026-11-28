@@ -86,8 +86,9 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
         abort(400, "The selected radio identity is invalid.")
     current_settings = getattr(node, settings_attr)
     current_prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
-    same_assignment = bool(current_settings and current_settings.devstr == desired_id and
-                           current_settings.serial == desired_serial)
+    same_assignment = bool(current_settings and
+                           (current_settings.devstr or "").strip() == desired_id and
+                           (current_settings.serial or "").strip() == desired_serial)
     if same_assignment and (node.rxchannel or "").startswith(current_prefix):
         return
     inventory_match = next((item for item in inventory or []
@@ -107,8 +108,8 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
                          if isinstance(item.get("serial", ""), str)]
     use_serial = bool(desired_serial and inventory_serials.count(desired_serial) == 1)
     owners = [other for other, other_settings in active_candidates
-              if ((use_serial and other_settings.serial == desired_serial) or
-                  (not use_serial and desired_id and other_settings.devstr == desired_id))]
+              if ((desired_id and other_settings.devstr == desired_id) or
+                  (use_serial and other_settings.serial == desired_serial))]
     if not owners:
         return
     if len(owners) > 1:
@@ -239,7 +240,7 @@ def create_app(settings: Settings | None = None) -> Flask:
         binding_validator=validate_live_task_binding,
     )
     inventory_snapshots: dict[str, dict] = {}
-    inventory_task_tokens: dict[str, str] = {}
+    inventory_task_tokens: dict[str, str | None] = {}
     inventory_lock = threading.Lock()
 
     def usb_inventory_snapshot(form, driver: str, actor: str):
@@ -252,27 +253,39 @@ def create_app(settings: Settings | None = None) -> Flask:
                 return None
             return snapshot["devices"]
 
-    def issue_usb_inventory_token(task: dict, actor: str) -> str:
+    def issue_usb_inventory_token(task: dict, actor: str, completed_at: float | None) -> str:
         with inventory_lock:
             cutoff = time.monotonic() - 120
             expired = [key for key, snapshot in inventory_snapshots.items()
                        if snapshot["created"] < cutoff]
             for key in expired:
                 inventory_snapshots.pop(key, None)
-            for task_id, token_value in list(inventory_task_tokens.items()):
-                if token_value not in inventory_snapshots:
-                    inventory_task_tokens.pop(task_id, None)
-            token = inventory_task_tokens.get(task["task_id"])
-            if token and token in inventory_snapshots:
-                return token
+                for task_id, token_value in inventory_task_tokens.items():
+                    if token_value == key:
+                        inventory_task_tokens[task_id] = None
+            task_id = task["task_id"]
+            if task_id in inventory_task_tokens:
+                token_value = inventory_task_tokens[task_id]
+                snapshot = inventory_snapshots.get(token_value or "")
+                if snapshot and snapshot["actor"] == actor and snapshot["driver"] == task["driver"]:
+                    return token_value or ""
+                inventory_task_tokens[task_id] = None
+                return ""
+            if completed_at is None or time.monotonic() - completed_at > 120:
+                inventory_task_tokens[task_id] = None
+                while len(inventory_task_tokens) > 500:
+                    inventory_task_tokens.pop(next(iter(inventory_task_tokens)))
+                return ""
             token = secrets.token_urlsafe(24)
-            inventory_task_tokens[task["task_id"]] = token
+            inventory_task_tokens[task_id] = token
             inventory_snapshots[token] = {
                 "actor": actor,
                 "driver": task["driver"],
                 "devices": task.get("result", {}).get("devices", []),
-                "created": time.monotonic(),
+                "created": completed_at,
             }
+            while len(inventory_task_tokens) > 500:
+                inventory_task_tokens.pop(next(iter(inventory_task_tokens)))
             return token
 
     @app.before_request
@@ -1184,7 +1197,8 @@ def create_app(settings: Settings | None = None) -> Flask:
         if task is None:
             return jsonify(error="Task was not found."), 404
         if task.get("status") == "succeeded" and task.get("operation") == "discover_inventory":
-            task["inventory_token"] = issue_usb_inventory_token(task, current_user() or "")
+            task["inventory_token"] = issue_usb_inventory_token(
+                task, current_user() or "", live_tasks.completion_time(task_id, current_user() or ""))
         return jsonify(task)
 
     return app

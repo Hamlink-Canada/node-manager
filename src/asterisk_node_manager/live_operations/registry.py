@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from .base import AsteriskSocket, OperationContext, OperationError, validate_nod
 from .queries import execute_query
 
 
+logger = logging.getLogger(__name__)
 DRIVERS = {"simpleusb": SimpleUSBOperations, "usbradio": USBRadioOperations}
 OPERATIONS = {"list_devices", "discover_device", "discover_inventory", "read_settings", "read_signal", "set_value", "reload_driver"}
 
@@ -40,8 +42,14 @@ def execute_operation(asterisk_socket: Path, driver: str, operation: str,
             if match.group(2) == "unassigned":
                 continue
             assigned_node = int(match.group(1))
-            output = implementation.read_settings(
-                OperationContext(assigned_node, str(assigned_node)))
+            try:
+                output = implementation.read_settings(
+                    OperationContext(assigned_node, str(assigned_node)))
+            except OperationError as exc:
+                # A device can disappear after listing; keep other readable devices available.
+                logger.debug("Skipping unavailable %s device on Node %s: %s",
+                             driver, assigned_node, exc)
+                continue
             devstr = re.search(r"^Device String is (.+)$", output, re.MULTILINE | re.IGNORECASE)
             serial = re.search(r"^Device Serial is (.+)$", output, re.MULTILINE | re.IGNORECASE)
             devices.append({"node": assigned_node,

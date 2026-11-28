@@ -114,6 +114,14 @@ class LiveTaskQueue:
             self._tasks.move_to_end(task_id)
             return self._public(record)
 
+    def completion_time(self, task_id: str, actor: str) -> float | None:
+        """Return the monotonic completion time for an actor-owned terminal task."""
+        with self._lock:
+            record = self._tasks.get(task_id)
+            if record is None or record["actor"] != actor:
+                return None
+            return record.get("_completed_monotonic")
+
     def _work(self) -> None:
         while True:
             task = self._queue.get()
@@ -147,9 +155,11 @@ class LiveTaskQueue:
                         result = execute_operation(self.asterisk_socket, task.driver, task.operation,
                                                    task.node_number, task.device, task.setting, task.value)
                 with self._lock:
+                    completed = self.clock()
                     record.update(status="succeeded", result=result,
                                   updated_at=datetime.now(timezone.utc).isoformat(),
-                                  _updated_monotonic=self.clock())
+                                  _updated_monotonic=completed,
+                                  _completed_monotonic=completed)
                     self._tasks.move_to_end(task.task_id)
                     if task.operation == "set_value":
                         record.update(persisted=False,
@@ -169,9 +179,11 @@ class LiveTaskQueue:
             except Exception as exc:
                 outcome_unknown = isinstance(exc, OperationError) and exc.outcome_unknown
                 with self._lock:
+                    completed = self.clock()
                     record.update(status="outcome_unknown" if outcome_unknown else "failed", error=str(exc),
                                   updated_at=datetime.now(timezone.utc).isoformat(),
-                                  _updated_monotonic=self.clock())
+                                  _updated_monotonic=completed,
+                                  _completed_monotonic=completed)
                     if outcome_unknown:
                         record["warning"] = (
                             "The command may have changed live Asterisk state. Read the current settings "
