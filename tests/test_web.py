@@ -1,6 +1,7 @@
 import hashlib
 import json
 from io import BytesIO
+from datetime import datetime
 
 import pytest
 from sqlalchemy import func, select
@@ -13,7 +14,8 @@ from asterisk_node_manager.database import (
 )
 from asterisk_node_manager.migrate import upgrade_database
 from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, CustomValue, Network,
-                                          Node, Setting, SimpleUSBSettings, USBRadioSettings)
+                                          Node, PeerMapping, Setting, SimpleUSBSettings,
+                                          USBRadioSettings)
 from asterisk_node_manager.web import _demo_diagnostic, create_app
 
 
@@ -131,6 +133,112 @@ def test_demo_mode_login_and_node_configuration_work_without_writer_socket(tmp_p
         assert "rxvoiceadj = 0.625" in generated_radio
     finally:
         _dispose(sessions, settings.database)
+
+
+def test_read_only_peer_page_shows_dns_error_and_last_successful_refresh(tmp_path):
+    settings = Settings(database=tmp_path / "manager.sqlite3",
+                        writer_allowlist=tmp_path / "writers",
+                        secret_key_file=tmp_path / "secret-key")
+    settings.writer_allowlist.write_text("writer\n")
+    settings.secret_key_file.write_text("test-secret-key")
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(PeerMapping(node_id="12345", host="radio.example.net", resolved_address="192.0.2.5",
+                           last_checked_at=datetime(2025, 1, 2, 4, 5),
+                           last_success_at=datetime(2025, 1, 2, 3, 4),
+                           last_error="temporary DNS failure"))
+        db.add(PeerMapping(node_id="12346", host="2001:db8::5", port=4570,
+                           resolved_address="2001:db8::5"))
+
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    with client.session_transaction() as browser_session:
+        browser_session["username"] = "reader"
+    response = client.get("/peers")
+
+    assert response.status_code == 200
+    assert b"temporary DNS failure" in response.data
+    assert b"Last successful refresh: 2025-01-02 03:04:00 UTC" in response.data
+    assert b"Last checked: 2025-01-02 04:05:00 UTC" in response.data
+    assert b"[2001:db8::5]:4570" in response.data
+    assert b"Remove" not in response.data
+    sessions.kw["bind"].dispose()
+
+
+def test_writer_can_save_dns_peer_while_holding_database_write_lock(monkeypatch, tmp_path):
+    settings = Settings(database=tmp_path / "manager.sqlite3",
+                        writer_allowlist=tmp_path / "writers",
+                        secret_key_file=tmp_path / "secret-key")
+    settings.writer_allowlist.write_text("writer\n")
+    settings.secret_key_file.write_text("test-secret-key")
+    upgrade_database(settings.database)
+    monkeypatch.setattr("asterisk_node_manager.peers.resolve_hostname",
+                        lambda _hostname: "192.0.2.15")
+    monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings: None)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    with client.session_transaction() as browser_session:
+        browser_session["username"] = "writer"
+
+    response = client.post("/peers", data={
+        "action": "add", "node_id": "12345", "host": "radio.example.net", "port": ""
+    })
+
+    assert response.status_code == 302
+    sessions = session_factory(settings.database)
+    with sessions() as db:
+        mapping = db.get(PeerMapping, "12345")
+        assert mapping.host == "radio.example.net"
+        assert mapping.resolved_address == "192.0.2.15"
+    sessions.kw["bind"].dispose()
+
+
+def test_dns_worker_retries_generation_until_pending_change_is_published(monkeypatch, tmp_path):
+    from asterisk_node_manager import web
+    from contextlib import contextmanager
+
+    class StopAfterTwoWaits:
+        waits = 0
+
+        def is_set(self):
+            return False
+
+        def wait(self, _interval):
+            self.waits += 1
+            return self.waits == 2
+
+    refresh_results = iter(({"12345"}, set()))
+    monkeypatch.setattr(web, "refresh_dns_mappings",
+                        lambda _database: next(refresh_results))
+    generation_attempts = []
+    lock_held = False
+
+    @contextmanager
+    def write_lock(_database):
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield
+        finally:
+            lock_held = False
+
+    monkeypatch.setattr(web, "database_write_lock", write_lock)
+
+    def request_generation(_settings):
+        assert lock_held
+        generation_attempts.append(True)
+        if len(generation_attempts) == 1:
+            raise OSError("temporary writer failure")
+
+    monkeypatch.setattr(web, "_request_generation", request_generation)
+    stopping = StopAfterTwoWaits()
+    settings = Settings(database=tmp_path / "manager.sqlite3", dns_refresh_interval=1)
+    web._peer_dns_refresh_worker(settings, stopping)
+
+    assert len(generation_attempts) == 2
 
 
 def test_non_demo_routes_require_login_and_writers_file(tmp_path):
@@ -635,6 +743,45 @@ def test_rpt_editor_uses_submitted_node_defaults_for_overrides(tmp_path):
             assert node.hangtime == 5000
     finally:
         _dispose(sessions, settings.database)
+
+
+def test_rpt_editor_does_not_persist_managed_peer_output_as_custom_value(tmp_path):
+    from asterisk_node_manager.generate import render_database
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(PeerMapping(node_id="12345", host="192.0.2.50",
+                           resolved_address="192.0.2.50"))
+    content = ("[nodes]\n12345 = radio@192.0.2.50/12345,NONE\n"
+               "[general]\ncustomoption = kept\n")
+    preview = client.post("/files/rpt.conf", data={"action": "preview", "content": content})
+    assert preview.status_code == 200
+    committed = client.post("/files/rpt.conf", data={
+        "action": "commit", "confirmed": "yes", "content": content,
+        "preview_hash": hashlib.sha256(content.encode()).hexdigest(),
+    })
+    assert committed.status_code == 302
+
+    with sessions() as db:
+        assert db.query(CustomValue).filter_by(
+            file_name="rpt.conf", section="nodes", key="12345").one_or_none() is None
+    with sessions.begin() as db:
+        mapping = db.get(PeerMapping, "12345")
+        mapping.node_id = "12346"
+    after_rename = render_database(settings.database)["rpt.conf"].decode()
+    assert "12346 = radio@192.0.2.50/12346,NONE" in after_rename
+    assert "12345 = radio@192.0.2.50/12345,NONE" not in after_rename
+    with sessions.begin() as db:
+        db.delete(db.get(PeerMapping, "12346"))
+    after_delete = render_database(settings.database)["rpt.conf"].decode()
+    assert "radio@192.0.2.50" not in after_delete
+    _dispose(sessions, settings.database)
 
 
 def test_rpt_editor_does_not_normalize_against_removed_custom_defaults(tmp_path):

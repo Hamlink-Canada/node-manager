@@ -15,12 +15,15 @@ from pathlib import Path
 
 from .config import load_settings
 from .encryption import require_encryption_key
-from .database import database_write_lock, session_factory, sqlite_snapshot
+from .database import (database_write_lock, restore_sqlite_snapshot, session_factory,
+                       sqlite_snapshot)
 from .asterisk_config import (expand_asterisk_inheritance, is_asterisk_include,
                               is_secret_key, parse_config)
 from .migrate import upgrade_database, validate_database_backup
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node,
-                     SimpleUSBSettings, USBRadioSettings)
+                     PeerMapping, SimpleUSBSettings, USBRadioSettings)
+from .peers import (format_peer_endpoint, normalize_peer_mapping,
+                    refresh_dns_mappings_unlocked)
 from .configuration import (NODE_CONFIG_FIELDS, apply_interface_config_values,
                             apply_node_config_values, node_config_values, node_fields_for_file)
 from .structured_config import (parse_extension_rule, parse_module_directive,
@@ -44,6 +47,20 @@ def _parser() -> argparse.ArgumentParser:
     writers = commands.add_parser("writers", help="Manage users who may change configuration through the web app")
     writers.add_argument("action", choices=("list", "add", "remove"))
     writers.add_argument("username", nargs="?")
+    peers = commands.add_parser("peers", help="Manage registration Node ID peer mappings")
+    peer_actions = peers.add_subparsers(dest="peer_action", required=True)
+    peer_actions.add_parser("list", help="List peer mappings")
+    peer_add = peer_actions.add_parser("add", help="Add a peer mapping")
+    peer_add.add_argument("node_id")
+    peer_add.add_argument("host")
+    peer_add.add_argument("--port", type=int)
+    peer_set = peer_actions.add_parser("set", help="Update a peer mapping")
+    peer_set.add_argument("existing_node_id")
+    peer_set.add_argument("node_id")
+    peer_set.add_argument("host")
+    peer_set.add_argument("--port", type=int)
+    peer_delete = peer_actions.add_parser("delete", help="Delete a peer mapping")
+    peer_delete.add_argument("node_id")
     return parser
 
 
@@ -65,14 +82,20 @@ def main() -> int:
             with session_factory(settings.database)() as session:
                 print(f"Nodes: {session.query(Node).count()}")
                 print(f"Networks: {session.query(Network).count()}")
+                print(f"Peer mappings: {session.query(PeerMapping).count()}")
         return 0
+    if args.command == "peers":
+        return _manage_peers(args, settings)
     if args.command == "generate":
         _require_root()
         from .generate import render_database
         from .writer import _replace_files
-        _replace_files(settings.asterisk_directory, render_database(
-            settings.database, network_profiles_enabled=settings.network_profiles_enabled,
-            default_network=settings.default_network))
+        # Keep rendering and publication ordered with database mutations so an
+        # older snapshot cannot overwrite configuration generated from newer data.
+        with database_write_lock(settings.database):
+            _replace_files(settings.asterisk_directory, render_database(
+                settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+                default_network=settings.default_network))
         print(f"Generated Asterisk configuration in {settings.asterisk_directory}")
         return 0
     if args.command == "backup":
@@ -93,48 +116,49 @@ def main() -> int:
             print(f"Not a valid Asterisk Node Manager backup: {args.path}", file=sys.stderr)
             return 2
         settings.database.parent.mkdir(parents=True, exist_ok=True)
-        previous = sqlite_snapshot(settings.database) if settings.database.exists() else None
-        fd, temp_name = tempfile.mkstemp(prefix=".node-manager-restore-", suffix=".sqlite3",
-                                         dir=settings.database.parent)
-        os.close(fd)
-        restored = Path(temp_name)
-        try:
-            with sqlite3.connect(args.path) as source, sqlite3.connect(restored) as target:
-                source.backup(target)
-            if previous is not None:
-                current_stat = settings.database.stat()
-                try:
-                    os.chown(restored, current_stat.st_uid, current_stat.st_gid)
-                except PermissionError:
-                    pass
+        with database_write_lock(settings.database):
+            previous = sqlite_snapshot(settings.database) if settings.database.exists() else None
+            fd, temp_name = tempfile.mkstemp(prefix=".node-manager-restore-", suffix=".sqlite3",
+                                             dir=settings.database.parent)
+            os.close(fd)
+            restored = Path(temp_name)
+            try:
+                with sqlite3.connect(args.path) as source, sqlite3.connect(restored) as target:
+                    source.backup(target)
+                if previous is not None:
+                    current_stat = settings.database.stat()
+                    try:
+                        os.chown(restored, current_stat.st_uid, current_stat.st_gid)
+                    except PermissionError:
+                        pass
+                    else:
+                        os.chmod(restored, current_stat.st_mode & 0o777)
                 else:
-                    os.chmod(restored, current_stat.st_mode & 0o777)
-            else:
-                try:
-                    database_uid = pwd.getpwnam("asterisk-node-manager").pw_uid
-                    database_gid = grp.getgrnam("asterisk-node-manager").gr_gid
-                except KeyError:
-                    os.chmod(restored, 0o640)
+                    try:
+                        database_uid = pwd.getpwnam("asterisk-node-manager").pw_uid
+                        database_gid = grp.getgrnam("asterisk-node-manager").gr_gid
+                    except KeyError:
+                        os.chmod(restored, 0o640)
+                    else:
+                        os.chown(restored, database_uid, database_gid)
+                        os.chmod(restored, 0o640)
+                os.replace(restored, settings.database)
+                upgrade_database(settings.database)
+                from .generate import render_database
+                from .writer import _replace_files
+                _replace_files(settings.asterisk_directory, render_database(
+                    settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+                    default_network=settings.default_network))
+            except Exception:
+                if previous is not None and previous.exists():
+                    os.replace(previous, settings.database)
                 else:
-                    os.chown(restored, database_uid, database_gid)
-                    os.chmod(restored, 0o640)
-            os.replace(restored, settings.database)
-            upgrade_database(settings.database)
-            from .generate import render_database
-            from .writer import _replace_files
-            _replace_files(settings.asterisk_directory, render_database(
-                settings.database, network_profiles_enabled=settings.network_profiles_enabled,
-                default_network=settings.default_network))
-        except Exception:
-            if previous is not None and previous.exists():
-                os.replace(previous, settings.database)
-            else:
-                settings.database.unlink(missing_ok=True)
-            raise
-        finally:
-            if previous is not None:
-                previous.unlink(missing_ok=True)
-            restored.unlink(missing_ok=True)
+                    settings.database.unlink(missing_ok=True)
+                raise
+            finally:
+                if previous is not None:
+                    previous.unlink(missing_ok=True)
+                restored.unlink(missing_ok=True)
         print(f"Database restored from {args.path} and configuration regenerated")
         return 0
     if args.command == "writers":
@@ -173,6 +197,89 @@ def main() -> int:
 def _require_root() -> None:
     if os.geteuid() != 0:
         raise SystemExit("This command requires root or sudo")
+
+
+def _manage_peers(args, settings) -> int:
+    if args.peer_action == "list":
+        if not Path(settings.database).exists():
+            print("Database is not initialized", file=sys.stderr)
+            return 2
+        with session_factory(settings.database)() as db:
+            mappings = db.query(PeerMapping).order_by(PeerMapping.node_id).all()
+            for mapping in mappings:
+                endpoint = format_peer_endpoint(mapping.host, mapping.port)
+                current = mapping.resolved_address or "pending"
+                status = mapping.last_error or ("checked" if mapping.last_checked_at else "not checked")
+                print(f"{mapping.node_id}\t{endpoint}\t{current}\t{status}")
+        return 0
+
+    _require_root()
+    upgrade_database(settings.database)
+    if args.peer_action != "delete":
+        if args.peer_action == "add":
+            old_node_id = None
+            node_id, raw_host, raw_port = args.node_id, args.host, args.port
+        else:
+            old_node_id = args.existing_node_id
+            node_id, raw_host, raw_port = args.node_id, args.host, args.port
+        try:
+            node_id, host, port, resolved_address = normalize_peer_mapping(
+                node_id, raw_host, raw_port)
+        except ValueError as error:
+            print(str(error), file=sys.stderr)
+            return 2
+
+    from .generate import render_database
+    from .writer import _replace_files
+    # Hold the same lock from mutation through publication so concurrent CLI
+    # operations cannot publish an older snapshot after a newer one.
+    with database_write_lock(settings.database):
+        snapshot = sqlite_snapshot(settings.database)
+        try:
+            if args.peer_action == "delete":
+                node_id = args.node_id
+                with session_factory(settings.database).begin() as db:
+                    mapping = db.get(PeerMapping, node_id)
+                    if mapping is None:
+                        print(f"No peer mapping for Node ID {node_id}", file=sys.stderr)
+                        return 2
+                    db.delete(mapping)
+            else:
+                with session_factory(settings.database).begin() as db:
+                    mapping = db.get(PeerMapping, old_node_id) if old_node_id else None
+                    if old_node_id and mapping is None:
+                        print(f"No peer mapping for Node ID {old_node_id}", file=sys.stderr)
+                        return 2
+                    existing = db.get(PeerMapping, node_id)
+                    if existing is not None and existing is not mapping:
+                        print(f"Node ID {node_id} already has a peer mapping", file=sys.stderr)
+                        return 2
+                    if mapping is None:
+                        mapping = PeerMapping(node_id=node_id, host=host, port=port,
+                                              resolved_address=resolved_address)
+                        db.add(mapping)
+                    else:
+                        host_changed = mapping.host != host
+                        mapping.node_id, mapping.host, mapping.port = node_id, host, port
+                        if host_changed:
+                            mapping.resolved_address = resolved_address
+                            mapping.last_checked_at = None
+                            mapping.last_success_at = None
+                            mapping.last_error = None
+            if args.peer_action != "delete" and resolved_address is None:
+                refresh_dns_mappings_unlocked(settings.database)
+            _replace_files(settings.asterisk_directory, render_database(
+                settings.database, network_profiles_enabled=settings.network_profiles_enabled,
+                default_network=settings.default_network))
+        except Exception:
+            restore_sqlite_snapshot(settings.database, snapshot)
+            snapshot = None
+            raise
+        finally:
+            if snapshot is not None:
+                snapshot.unlink(missing_ok=True)
+    print(f"Peer mappings updated; configuration generated in {settings.asterisk_directory}")
+    return 0
 
 
 def _node_number_from_section(section: str) -> int | None:
@@ -289,6 +396,9 @@ def _import_config(path: Path, commit: bool, settings) -> int:
                         and _node_number_from_section(section) is not None):
                     continue
                 for key, value in entries.items():
+                    if (item.name == "rpt.conf" and section == "nodes"
+                            and db.get(PeerMapping, key) is not None):
+                        continue
                     _set_config_value(db, item.name, section, key, value)
             structured_lines = {}
             if item.name in {"modules.conf", "extensions.conf"}:

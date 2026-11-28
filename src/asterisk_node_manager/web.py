@@ -35,13 +35,15 @@ from .database import (acquire_database_write_lock, database_exists, database_wr
 from .asterisk_config import SECRET_VALUE, is_asterisk_include, is_secret_key, parse_config
 from .generate import GENERATED_FILES, render_database
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node, Setting,
-                     SimpleUSBSettings, USBRadioSettings)
+                     PeerMapping, SimpleUSBSettings, USBRadioSettings)
 from .structured_config import (parse_extension_rule, parse_module_directive,
                                 save_structured_lines)
 from .migrate import upgrade_database
 from .demo import DEMO_USERNAME, initialize_demo
 from .networks import (NETWORK_DEFAULTS, NETWORK_FIELD_DEFINITIONS, load_network_profiles,
                        network_fields, network_overrides, parse_network_profile)
+from .peers import (normalize_peer_mapping, refresh_dns_mappings,
+                    refresh_dns_mappings_unlocked)
 from . import __version__
 from .live_operations.base import AsteriskSocket, OperationError
 from .live_operations.queries import QUERY_COMMANDS, query_demo_asterisk
@@ -305,6 +307,74 @@ def create_app(settings: Settings | None = None) -> Flask:
                                  .offset((page - 1) * page_size).limit(page_size)).all()
         return render_template("changes.html", changes=changes, page=page,
                                page_count=page_count, total=total)
+
+    @app.get("/peers")
+    @login_required
+    def peers_page():
+        with sessions() as db:
+            peer_mappings = db.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
+        return render_template("peers.html", peer_mappings=peer_mappings,
+                               dns_refresh_interval=settings.dns_refresh_interval)
+
+    @app.post("/peers")
+    @write_required
+    def save_peer_mapping():
+        action = request.form.get("action", "add")
+        if action not in {"add", "update", "delete"}:
+            abort(400, "Choose add, update, or delete")
+        if action == "delete":
+            node_id = request.form.get("existing_node_id", "")
+            with sessions.begin() as db:
+                mapping = db.get(PeerMapping, node_id)
+                if mapping is None:
+                    abort(404)
+                db.delete(mapping)
+                _record_change(db, current_user() or "", f"Removed peer mapping {node_id}",
+                               {"record": "peer_mapping", "node_id": node_id,
+                                "operation": "delete"})
+            dispose_database_engine(settings.database)
+            _regenerate_or_503(settings)
+            return redirect(url_for("peers_page"))
+        try:
+            node_id, host, port, resolved_address = normalize_peer_mapping(
+                request.form.get("node_id", ""), request.form.get("host", ""),
+                request.form.get("port", ""))
+        except ValueError as error:
+            abort(400, str(error))
+
+        old_node_id = request.form.get("existing_node_id", "") if action == "update" else None
+        with sessions.begin() as db:
+            mapping = db.get(PeerMapping, old_node_id) if old_node_id else None
+            if old_node_id and mapping is None:
+                abort(404)
+            existing = db.get(PeerMapping, node_id)
+            if existing is not None and existing is not mapping:
+                abort(409, "That Node ID already has a peer mapping")
+            operation = "update" if mapping else "create"
+            if mapping is None:
+                mapping = PeerMapping(node_id=node_id, host=host, port=port,
+                                     resolved_address=resolved_address)
+                db.add(mapping)
+            else:
+                host_changed = mapping.host != host
+                mapping.node_id, mapping.host, mapping.port = node_id, host, port
+                if host_changed:
+                    mapping.resolved_address = resolved_address
+                    mapping.last_checked_at = None
+                    mapping.last_success_at = None
+                    mapping.last_error = None
+            _record_change(db, current_user() or "", f"{operation.title()} peer mapping {node_id}",
+                           {"record": "peer_mapping", "node_id": node_id,
+                            "host": host, "port": port, "operation": operation})
+        dispose_database_engine(settings.database)
+        if resolved_address is None:
+            try:
+                # This request already holds the database write lock.
+                refresh_dns_mappings_unlocked(settings.database)
+            except OSError:
+                logger.exception("Could not perform initial peer DNS refresh")
+        _regenerate_or_503(settings)
+        return redirect(url_for("peers_page"))
 
     @app.get("/networks")
     @login_required
@@ -924,6 +994,26 @@ def _request_generation(settings: Settings) -> None:
         raise OSError(response.get("error", "configuration generation failed"))
 
 
+def _peer_dns_refresh_worker(settings: Settings, stopping: threading.Event) -> None:
+    """Refresh DNS-backed peer mappings and publish generated changes."""
+    pending: set[str] = set()
+    while not stopping.is_set():
+        try:
+            pending.update(refresh_dns_mappings(settings.database))
+            if pending:
+                with database_write_lock(settings.database):
+                    _request_generation(settings)
+                # Do not reload Asterisk here. Revisit automatic reload and its
+                # permission boundary when ADR 0016 is implemented.
+                logger.info("Published peer DNS changes for Node IDs: %s",
+                            ", ".join(sorted(pending)))
+                pending.clear()
+        except Exception:
+            logger.exception("Peer DNS refresh failed")
+        if stopping.wait(settings.dns_refresh_interval):
+            break
+
+
 def _request_authentication(settings: Settings, username: str, password: str) -> bool:
     if settings.demo_mode:
         return username == DEMO_USERNAME
@@ -1085,6 +1175,8 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
         for row in db.scalars(select(CustomLine).where(
             CustomLine.file_name == filename, CustomLine.is_default.is_(True)))
         if row.content.strip())
+    managed_peer_ids = ({node_id for node_id in db.scalars(select(PeerMapping.node_id)).all()}
+                        if filename == "rpt.conf" else set())
     db.query(CustomValue).filter_by(file_name=filename).delete()
     db.query(CustomLine).filter_by(file_name=filename, is_default=False).delete()
     sections_with_codec_directives = {
@@ -1118,6 +1210,13 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
                 continue
             for key, value in entries.items():
                 previous = prior_values.get((section, key))
+                if section == "nodes" and key in managed_peer_ids:
+                    # The rendered peer line is owned by PeerMapping. Keep any
+                    # pre-existing manual fallback, but never persist the rendered
+                    # managed value as an independent custom entry.
+                    if isinstance(previous, CustomValue):
+                        _set_custom_value(db, filename, section, key, previous.value)
+                    continue
                 if value == SECRET_VALUE and previous is not None and previous.secret:
                     value = previous.value
                 _set_custom_value(db, filename, section, key, value)
@@ -1246,12 +1345,24 @@ def main() -> int:
     app = create_app(settings)
     if not settings.demo_mode:
         _request_generation(settings)
+    stopping = threading.Event()
+    refresh_thread = None
+    if not settings.demo_mode:
+        refresh_thread = threading.Thread(target=_peer_dns_refresh_worker,
+                                          args=(settings, stopping),
+                                          name="peer-dns-refresh", daemon=True)
+        refresh_thread.start()
     logger.info("Listening on http://%s:%d", settings.listen_address, settings.port)
     # Containers can run this process as PID 1, where default SIGTERM handling
     # is ignored by Linux. Handle both Docker's stop signal and terminal Ctrl+C.
     signal.signal(signal.SIGTERM, _handle_shutdown)
     signal.signal(signal.SIGINT, _handle_shutdown)
-    serve(app, host=settings.listen_address, port=settings.port)
+    try:
+        serve(app, host=settings.listen_address, port=settings.port)
+    finally:
+        stopping.set()
+        if refresh_thread is not None:
+            refresh_thread.join(timeout=5)
     return 0
 
 

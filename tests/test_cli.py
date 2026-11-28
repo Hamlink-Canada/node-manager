@@ -2,10 +2,12 @@ from asterisk_node_manager import cli
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import session_factory
 from asterisk_node_manager.configuration import node_config_values
-from asterisk_node_manager.models import CustomValue, Node
+from asterisk_node_manager.models import CustomValue, Node, PeerMapping
 from asterisk_node_manager.generate import render_database
+import pytest
 from asterisk_node_manager.migrate import upgrade_database
 import sqlite3
+from contextlib import contextmanager
 
 
 def test_import_preview_does_not_create_database_or_change_files(tmp_path):
@@ -44,6 +46,40 @@ def test_import_commit_maps_known_fields_and_regenerates(monkeypatch, tmp_path):
             assert session.query(CustomValue).filter_by(
                 file_name="rpt.conf", section="1234", key="customoption").one().value == "kept"
         assert "customoption = kept" in render_database(settings.database)["rpt.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+
+def test_import_skips_generated_entries_for_managed_peers(monkeypatch, tmp_path):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / "rpt.conf").write_text(
+        "[nodes]\n12345 = radio@192.0.2.50/12345,NONE\n"
+        "23456 = radio@192.0.2.60/23456,NONE\n"
+    )
+    settings = Settings(database=tmp_path / "manager.sqlite3",
+                        asterisk_directory=tmp_path / "asterisk")
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as session:
+        session.add(PeerMapping(node_id="12345", host="peer.example.net",
+                                resolved_address="192.0.2.70"))
+    sessions.kw["bind"].dispose()
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *args: None)
+
+    assert cli._import_config(source, True, settings) == 0
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as session:
+            assert session.query(CustomValue).filter_by(
+                file_name="rpt.conf", section="nodes", key="12345").one_or_none() is None
+            assert session.query(CustomValue).filter_by(
+                file_name="rpt.conf", section="nodes", key="23456").one_or_none() is not None
+            session.delete(session.get(PeerMapping, "12345"))
+        rendered = render_database(settings.database)["rpt.conf"].decode()
+        assert "192.0.2.50" not in rendered
+        assert "192.0.2.60" in rendered
     finally:
         sessions.kw["bind"].dispose()
 
@@ -204,3 +240,65 @@ def test_restore_rejects_unrelated_sqlite_database_without_replacing_current(mon
     assert cli.main() == 2
     with sessions() as session:
         assert session.query(Node).filter_by(node_number=1234).one().name == "Existing node"
+
+
+def test_generate_holds_database_write_lock_through_render_and_publish(monkeypatch, tmp_path):
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    lock_held = False
+    rendered = []
+    published = []
+
+    @contextmanager
+    def write_lock(_database):
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield
+        finally:
+            lock_held = False
+
+    def render(database, **_kwargs):
+        assert lock_held
+        rendered.append(database)
+        return {"rpt.conf": b"[general]\n"}
+
+    def publish(directory, files):
+        assert lock_held
+        published.append((directory, files))
+
+    monkeypatch.setattr(cli, "load_settings", lambda _path=None: settings)
+    monkeypatch.setattr(cli, "require_encryption_key", lambda _key: None)
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr(cli, "database_write_lock", write_lock)
+    monkeypatch.setattr("asterisk_node_manager.generate.render_database", render)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", publish)
+    monkeypatch.setattr("sys.argv", ["astnode", "generate"])
+
+    assert cli.main() == 0
+    assert rendered == [settings.database]
+    assert published == [(settings.asterisk_directory, {"rpt.conf": b"[general]\n"})]
+    assert not lock_held
+
+
+def test_peer_mapping_change_rolls_back_when_configuration_publish_fails(monkeypatch, tmp_path):
+    settings = Settings(database=tmp_path / "manager.sqlite3",
+                        asterisk_directory=tmp_path / "asterisk")
+    upgrade_database(settings.database)
+    monkeypatch.setattr(cli, "load_settings", lambda _path=None: settings)
+    monkeypatch.setattr(cli, "require_encryption_key", lambda _key: None)
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("sys.argv", ["astnode", "peers", "add", "12345", "192.0.2.25"])
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files",
+                        lambda *_args: (_ for _ in ()).throw(OSError("disk unavailable")))
+
+    with pytest.raises(OSError, match="disk unavailable"):
+        cli.main()
+    sessions = session_factory(settings.database)
+    with sessions() as db:
+        assert db.get(PeerMapping, "12345") is None
+
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *_args: None)
+    assert cli.main() == 0
+    with sessions() as db:
+        assert db.get(PeerMapping, "12345").resolved_address == "192.0.2.25"
+    sessions.kw["bind"].dispose()

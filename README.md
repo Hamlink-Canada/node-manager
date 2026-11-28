@@ -68,6 +68,17 @@ update records by profile key. In Docker Compose, place profiles in the local
 `network-profiles/` directory. The AllStarLink profile remains the only
 network seeded by the database migration.
 
+Peer mappings are managed separately from network profiles. Use the web
+interface or `astnode peers add NODE_ID HOST [--port PORT]`,
+`astnode peers set EXISTING_NODE_ID NODE_ID HOST [--port PORT]`,
+`astnode peers delete NODE_ID`, and `astnode peers list` to manage registration
+Node ID endpoints. DNS-backed
+mappings are refreshed by the web service every five minutes by default;
+configure `peers.dns_refresh_interval` to change the installation-wide polling
+interval. A failed refresh keeps the last successful address in generated
+configuration. A DNS mapping with no successful lookup is saved but omitted
+from `rpt.conf` until it resolves.
+
 Module load directives and dialplan extension rules use dedicated database
 tables. The generated module list infers radio channel driver loading from
 configured node interfaces. Built-in extension rules remain stored alongside

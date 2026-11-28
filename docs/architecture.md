@@ -20,6 +20,17 @@ objects are not stored. Status reporting and node lookup values are emitted as
 per-node `rpt.conf` settings. Registration server fields describe the service
 endpoint; registration directives still require credentials for each node.
 
+Peer mappings are a separate global lookup source. Each registration Node ID
+has at most one mapping to an IPv4 or IPv6 literal or DNS hostname, independent
+of network profile selection. Generated `[nodes]` entries override profile DNS
+or external-file lookup results for the same Node ID. DNS mappings retain the
+configured hostname and last successful resolved address. The web service
+checks DNS-backed rows at `peers.dns_refresh_interval` (300 seconds by
+default), selecting the first address returned by the system resolver. A new
+unresolved mapping is omitted from generated `rpt.conf`; after a successful
+lookup, failures retain the last good address and appear in the web interface.
+Address changes publish new generated files without reloading Asterisk.
+
 The astnode CLI and Flask application use the same library and database
 models. Flask templates and static assets live under the package's `web/`
 directory; Asterisk configuration templates live under `conf/`.

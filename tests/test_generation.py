@@ -12,6 +12,7 @@ from asterisk_node_manager.models import (
     ModuleDirective,
     Network,
     Node,
+    PeerMapping,
     SimpleUSBSettings,
     USBRadioSettings,
 )
@@ -41,6 +42,26 @@ def test_generation_renders_typed_node_and_simpleusb_settings(database):
     assert "rxmixerset = 644" in simpleusb
     assert "rxboost = yes" in simpleusb
     assert "rxmixerset = 500" not in simpleusb
+
+
+def test_generation_renders_managed_peer_mappings_and_omits_unresolved_dns(database):
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as session:
+            session.add_all([
+                PeerMapping(node_id="12345", host="radio.example.net", port=4570,
+                            resolved_address="192.0.2.5"),
+                PeerMapping(node_id="12346", host="waiting.example.net"),
+                ConfigValue(file_name="rpt.conf", section="nodes", key="12345",
+                            value="old@192.0.2.9/12345", secret=False),
+            ])
+        rpt = render_database(database)["rpt.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+    assert "12345 = radio@192.0.2.5:4570/12345,NONE" in rpt
+    assert "old@192.0.2.9" not in rpt
+    assert "12346 =" not in rpt
 
 
 def test_generation_renders_typed_usbradio_settings_only_for_radio_nodes(database):

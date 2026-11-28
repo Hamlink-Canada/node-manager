@@ -15,7 +15,8 @@ from .configuration import (interface_config_values, node_config_values,
                             node_fields_for_file)
 from .database import session_factory
 from .models import (ConfigValue, CustomLine, CustomValue, ExtensionRule, ModuleDirective,
-                     Network, Node, Setting)
+                     Network, Node, PeerMapping, Setting)
+from .peers import render_peer_entry
 from .networks import network_fields
 
 GENERATED_FILES = ("rpt.conf", "iax.conf", "extensions.conf", "modules.conf",
@@ -126,6 +127,7 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                        if advanced_networks else default_network)
         default_profile = session.scalar(select(Network).where(Network.stable_key == default_key))
         nodes = list(session.scalars(select(Node).order_by(Node.node_number)))
+        peer_mappings = list(session.scalars(select(PeerMapping).order_by(PeerMapping.node_id)))
         simpleusb_fields = node_fields_for_file("simpleusb.conf")
         usbradio_fields = node_fields_for_file("usbradio.conf")
         file_values = list(session.scalars(select(ConfigValue).order_by(
@@ -295,6 +297,20 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                                                       line_number=source.line_number))
             template_name = f"{filename}.j2"
             if filename == "rpt.conf":
+                peer_ids = {mapping.node_id for mapping in peer_mappings}
+                # A managed Peer Mapping owns its [nodes] key and replaces any
+                # manually preserved value for the same registration Node ID.
+                values = [value for value in values if not (
+                    value.section == "nodes" and value.key in peer_ids)]
+                custom = [line for line in custom if not (
+                    line.section == "nodes"
+                    and (match := re.match(r"^\s*(\d+)\s*(?:=>|=)", line.content))
+                    and match.group(1) in peer_ids)]
+                for mapping in peer_mappings:
+                    entry = render_peer_entry(mapping)
+                    if entry:
+                        custom.append(SimpleNamespace(section="nodes", content=entry,
+                                                      line_number=10**9))
                 node_sections = {str(node.node_number) for node in nodes}
                 base_sections = [section for section in base_sections if section not in node_sections]
                 for node in nodes_context:

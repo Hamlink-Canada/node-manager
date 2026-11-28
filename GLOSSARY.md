@@ -17,6 +17,13 @@ configuration. It is not the registration identity term **Node ID**.
 
 _Avoid_: network-specific node number.
 
+### Peer Mapping
+
+An administrator-managed association between a registration **Node ID** and the
+network endpoint used to reach that peer.
+
+_Avoid_: Node Number mapping.
+
 ### Live tuning
 
 A temporary change to an Asterisk USB radio driver's runtime tuning values.

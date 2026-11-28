@@ -84,6 +84,34 @@ class Node(Base):
                                      uselist=False, cascade="all, delete-orphan")
 
 
+class PeerMapping(Base):
+    """Administrator-managed registration Node ID to IAX endpoint mapping."""
+    __tablename__ = "peer_mappings"
+    __table_args__ = (
+        CheckConstraint("length(node_id) >= 4 AND node_id NOT GLOB '*[^0-9]*'",
+                        name="ck_peer_mappings_node_id_digits"),
+        CheckConstraint("port IS NULL OR (port >= 1 AND port <= 65535)",
+                        name="ck_peer_mappings_port"),
+    )
+    node_id = Column(String, primary_key=True)
+    host = Column(String(253), nullable=False)
+    port = Column(Integer, nullable=True)
+    resolved_address = Column(String(64), nullable=True)
+    refresh_version = Column(Integer, nullable=False, default=0, server_default="0")
+    last_checked_at = Column(DateTime, nullable=True)
+    last_success_at = Column(DateTime, nullable=True)
+    last_error = Column(Text, nullable=True)
+
+    @property
+    def is_dns(self) -> bool:
+        from ipaddress import ip_address
+        try:
+            ip_address(self.host)
+            return False
+        except ValueError:
+            return True
+
+
 class SimpleUSBSettings(Base):
     __tablename__ = "simpleusb_settings"
     id = Column(Integer, primary_key=True)

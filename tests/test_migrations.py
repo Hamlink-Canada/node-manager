@@ -30,7 +30,7 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
     engine = create_engine(f"sqlite:///{database}")
     inspector = inspect(engine)
 
-    assert {"settings", "networks", "nodes", "simpleusb_settings", "usbradio_settings",
+    assert {"settings", "networks", "nodes", "peer_mappings", "simpleusb_settings", "usbradio_settings",
             "config_values", "custom_values", "custom_lines", "module_directives",
             "extension_rules", "changes", "generated_files"} <= set(
                 inspector.get_table_names())
@@ -59,6 +59,21 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
         assert allstar == ("http", "register.allstarlink.org",
                            "http://stats.allstarlink.org/uhandler", "dns", "nodes.allstarlink.org")
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0001_initial_schema"
+    engine.dispose()
+
+
+def test_initial_migration_downgrade_drops_peer_mappings_and_can_upgrade_again(tmp_path):
+    database = tmp_path / "roundtrip.sqlite3"
+    config = _alembic_config(database)
+    command.upgrade(config, "head")
+    command.downgrade(config, "base")
+    engine = create_engine(f"sqlite:///{database}")
+    assert "peer_mappings" not in inspect(engine).get_table_names()
+    engine.dispose()
+
+    command.upgrade(config, "head")
+    engine = create_engine(f"sqlite:///{database}")
+    assert "peer_mappings" in inspect(engine).get_table_names()
     engine.dispose()
 
 
