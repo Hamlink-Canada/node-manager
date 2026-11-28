@@ -146,6 +146,7 @@
   const usbInventory = document.getElementById('setup-usb-inventory');
   let usbDevices = [];
   let usbAssignments = {};
+  let usbInventoryComplete = false;
   let refreshGeneration = 0;
   let identityDriver = interfaceSelect.value === 'SimpleUSB' || interfaceSelect.value === 'Radio'
     ? interfaceSelect.value : '';
@@ -194,18 +195,19 @@
     const preservedAction = usbAction.value;
     const preservedOwner = usbOwner.value;
     usbAssignments = JSON.parse(usbPanel.dataset.assignments || '{}')[driver] || [];
-    usbDevices = []; usbInventory.value = ''; usbMode.value = preservedAction; usbAction.value = preservedAction;
+    usbDevices = []; usbInventoryComplete = false; usbInventory.value = ''; usbMode.value = preservedAction; usbAction.value = preservedAction;
     usbConflict.hidden = true;
     usbSelect.disabled = true; usbStatus.textContent = 'Reading devices from Asterisk…';
     try {
       const inventory = await runUsb(driver, 'discover_inventory');
       if (generation !== refreshGeneration || driver !== (interfaceSelect.value === 'SimpleUSB' ? 'simpleusb' : 'usbradio')) return;
       usbDevices = Array.isArray(inventory.devices) ? inventory.devices : [];
+      usbInventoryComplete = inventory.complete === true;
       usbInventory.value = inventory.inventory_token;
       usbSelect.replaceChildren(new Option('Unassigned', ''));
       usbDevices.forEach((device) => usbSelect.add(new Option(`Node ${device.node} · ${device.devstr}${device.serial ? ` · S/N ${device.serial}` : ''}`, String(device.node))));
       let restored = usbDevices.find((device) => preservedDevstr && device.devstr === preservedDevstr);
-      if (!restored && preservedSerial) {
+      if (!restored && preservedSerial && usbInventoryComplete) {
         const serialMatches = usbDevices.filter((device) => device.serial === preservedSerial);
         if (serialMatches.length === 1) restored = serialMatches[0];
       }
@@ -231,7 +233,7 @@
   function updateUsbSelection(selected, priorAction = '', priorOwner = '', preserveConfirmedOwner = true) {
     usbDevstr.value = selected?.devstr || ''; usbSerial.value = selected?.serial || '';
     const inventorySerialMatches = selected?.serial ? usbDevices.filter((item) => item.serial === selected.serial) : [];
-    const serialOwners = inventorySerialMatches.length === 1 ? usbAssignments.filter((item) => item.serial === selected.serial) : [];
+    const serialOwners = usbInventoryComplete && inventorySerialMatches.length === 1 ? usbAssignments.filter((item) => item.serial === selected.serial) : [];
     const ownerRow = serialOwners.length === 1 ? serialOwners[0] : usbAssignments.find((item) => item.devstr === selected?.devstr);
     const owner = ownerRow ? Number(ownerRow.node_number) : selected?.node;
     const currentNode = Number(document.getElementById('node-number').value || 0);

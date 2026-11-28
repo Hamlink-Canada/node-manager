@@ -189,12 +189,15 @@ def test_demo_device_listing_matches_channel_driver_format():
                             None, None, None)
     usbradio = TaskRequest("b" * 32, "demo", "usbradio", "list_devices", None,
                            None, None, None)
+    inventory = TaskRequest("c" * 32, "demo", "simpleusb", "discover_inventory", None,
+                            None, None, None)
 
     assert tasks._mock(simpleusb)["output"] == (
         "Device [1000] is assigned to device=hw:2,0 card=2\n"
         "Device [1001] is assigned to device=unassigned card=-1"
     )
     assert tasks._mock(usbradio)["output"] == "Device [1002] is assigned to device=hw:3,0 card=3"
+    assert tasks._mock(inventory)["complete"] is True
 
 
 def test_inventory_keeps_devices_when_an_individual_settings_read_fails(monkeypatch):
@@ -216,7 +219,8 @@ def test_inventory_keeps_devices_when_an_individual_settings_read_fails(monkeypa
 
     result = registry.execute_operation(Path("unused"), "simpleusb", "discover_inventory")
 
-    assert result == {"devices": [{"node": 1000, "devstr": "hw:2,0", "serial": "SN-1000"}]}
+    assert result == {"devices": [{"node": 1000, "devstr": "hw:2,0", "serial": "SN-1000"}],
+                      "complete": False}
 
 
 def test_transmitting_usbradio_settings_require_explicit_confirmation():

@@ -143,6 +143,7 @@
   let discoveryGeneration = 0;
   let settingsGeneration = 0;
   let deviceChangedByUser = false;
+  let inventoryComplete = false;
   const assignments = JSON.parse(panel.dataset.assignments || '[]');
 
   async function waitTask(task) {
@@ -166,6 +167,7 @@
   async function listDevices() {
     const generation = ++discoveryGeneration;
     devices = [];
+    inventoryComplete = false;
     inventoryField.value = '';
     deviceSelect.disabled = true;
     status.textContent = 'Reading devices from Asterisk…';
@@ -173,12 +175,13 @@
       const result = await run('discover_inventory');
       if (generation !== discoveryGeneration) return;
       devices = Array.isArray(result.devices) ? result.devices : [];
+      inventoryComplete = result.complete === true;
       inventoryField.value = result.inventory_token;
       deviceSelect.replaceChildren(new Option('Unassigned', ''));
       const serialCounts = new Map();
       devices.forEach((device) => { if (device.serial) serialCounts.set(device.serial, (serialCounts.get(device.serial) || 0) + 1); });
       devices.forEach((device) => {
-        const identity = device.serial && serialCounts.get(device.serial) === 1 ? device.serial : device.devstr;
+        const identity = inventoryComplete && device.serial && serialCounts.get(device.serial) === 1 ? device.serial : device.devstr;
         device.identity = identity;
         const label = `Node ${device.node} · ${device.devstr}${device.serial ? ` · S/N ${device.serial}` : ''}`;
         const option = new Option(label, String(device.node));
@@ -188,7 +191,7 @@
       });
       const stableMatches = devices.filter((device) => panel.dataset.currentSerial &&
         device.serial === panel.dataset.currentSerial);
-      const refreshedBySerial = stableMatches.length === 1 && stableMatches[0].devstr !== panel.dataset.currentDevstr;
+      const refreshedBySerial = inventoryComplete && stableMatches.length === 1 && stableMatches[0].devstr !== panel.dataset.currentDevstr;
       if (refreshedBySerial) {
         const refreshed = stableMatches[0];
         deviceSelect.value = String(refreshed.node);
@@ -227,7 +230,7 @@
     devstrField.value = selected.devstr;
     serialField.value = selected.serial || (selected.devstr === panel.dataset.currentDevstr ? panel.dataset.currentSerial : '');
     const inventorySerialMatches = selected.serial ? devices.filter((item) => item.serial === selected.serial) : [];
-    const serialOwners = inventorySerialMatches.length === 1 ? assignments.filter((item) => item.serial === selected.serial) : [];
+    const serialOwners = inventoryComplete && inventorySerialMatches.length === 1 ? assignments.filter((item) => item.serial === selected.serial) : [];
     const ownerRow = serialOwners.length === 1 ? serialOwners[0] : assignments.find((item) => item.devstr === selected.devstr);
     const owner = ownerRow ? Number(ownerRow.node_number) : selected.node;
     const ownerNode = Number({{ node_number }});

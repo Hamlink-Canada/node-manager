@@ -68,7 +68,7 @@ logger = logging.getLogger(__name__)
 
 
 def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
-                                inventory: list[dict[str, str | int]] | None) -> None:
+                                inventory: dict | None) -> None:
     """Validate a selected physical radio and atomically move or swap it."""
     channel = values.get("rxchannel", "")
     driver = ("simpleusb" if channel.startswith("SimpleUSB/") else
@@ -91,7 +91,9 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
                            (current_settings.serial or "").strip() == desired_serial)
     if same_assignment and (node.rxchannel or "").startswith(current_prefix):
         return
-    inventory_match = next((item for item in inventory or []
+    inventory_devices = inventory.get("devices", []) if inventory else []
+    inventory_complete = bool(inventory and inventory.get("complete") is True)
+    inventory_match = next((item for item in inventory_devices
                             if item.get("devstr") == desired_id and
                             (not item.get("serial") or item.get("serial") == desired_serial)), None)
     if inventory_match is None:
@@ -104,9 +106,10 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
         if (other_settings and other_channel.startswith("SimpleUSB/" if driver == "simpleusb" else "Radio/")
                 and (other_settings.serial or other_settings.devstr)):
             active_candidates.append((other, other_settings))
-    inventory_serials = [item.get("serial", "") for item in inventory or []
+    inventory_serials = [item.get("serial", "") for item in inventory_devices
                          if isinstance(item.get("serial", ""), str)]
-    use_serial = bool(desired_serial and inventory_serials.count(desired_serial) == 1)
+    use_serial = bool(inventory_complete and desired_serial and
+                       inventory_serials.count(desired_serial) == 1)
     owners = [other for other, other_settings in active_candidates
               if ((desired_id and other_settings.devstr == desired_id) or
                   (use_serial and other_settings.serial == desired_serial))]
@@ -133,10 +136,15 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
     )
     if action == "swap" and not has_active_same_driver_assignment:
         abort(409, "Swap requires this node to have an active assignment for the same driver. Choose Move instead.")
-    if action == "swap" and old_id and any(
+    source_serial_is_unique = bool(
+        inventory_complete and old_serial and inventory_serials.count(old_serial) == 1
+    )
+    if action == "swap" and (old_id or source_serial_is_unique) and any(
             other.id not in {node.id, owner.id} and
             (other.rxchannel or "").startswith(current_prefix) and
-            getattr(other, settings_attr) and getattr(other, settings_attr).devstr == old_id
+            getattr(other, settings_attr) and
+            ((old_id and getattr(other, settings_attr).devstr == old_id) or
+             (source_serial_is_unique and getattr(other, settings_attr).serial == old_serial))
             for other in candidates):
         abort(409, "This node's current device is already assigned elsewhere. Resolve that conflict before swapping.")
     if action == "move":
@@ -251,7 +259,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                     time.monotonic() - snapshot["created"] > 120):
                 inventory_snapshots.pop(token, None)
                 return None
-            return snapshot["devices"]
+            return {"devices": snapshot["devices"], "complete": snapshot["complete"]}
 
     def issue_usb_inventory_token(task: dict, actor: str, completed_at: float | None) -> str:
         with inventory_lock:
@@ -282,6 +290,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "actor": actor,
                 "driver": task["driver"],
                 "devices": task.get("result", {}).get("devices", []),
+                "complete": task.get("result", {}).get("complete") is True,
                 "created": completed_at,
             }
             while len(inventory_task_tokens) > 500:

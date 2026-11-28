@@ -37,6 +37,7 @@ def execute_operation(asterisk_socket: Path, driver: str, operation: str,
     if operation == "discover_inventory":
         listing = implementation.list_devices()
         devices = []
+        complete = True
         for match in re.finditer(r"^Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)",
                                  listing, re.MULTILINE):
             if match.group(2) == "unassigned":
@@ -49,13 +50,14 @@ def execute_operation(asterisk_socket: Path, driver: str, operation: str,
                 # A device can disappear after listing; keep other readable devices available.
                 logger.debug("Skipping unavailable %s device on Node %s: %s",
                              driver, assigned_node, exc)
+                complete = False
                 continue
             devstr = re.search(r"^Device String is (.+)$", output, re.MULTILINE | re.IGNORECASE)
             serial = re.search(r"^Device Serial is (.+)$", output, re.MULTILINE | re.IGNORECASE)
             devices.append({"node": assigned_node,
                             "devstr": devstr.group(1).strip() if devstr else match.group(2),
                             "serial": serial.group(1).strip() if serial else ""})
-        return {"devices": devices}
+        return {"devices": devices, "complete": complete}
     if operation == "reload_driver":
         return {"output": implementation.reload_driver()}
     validated_node = validate_node_number(node_number)

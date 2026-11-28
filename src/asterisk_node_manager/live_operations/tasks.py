@@ -220,7 +220,7 @@ class LiveTaskQueue:
                 devices.append({"node": number,
                                 "devstr": devstr.group(1).strip() if devstr else match.group(2),
                                 "serial": serial.group(1).strip() if serial else ""})
-            return {"devices": devices}
+            return {"devices": devices, "complete": True}
         if task.operation == "discover_device":
             listing = self._mock(replace(task, operation="list_devices"))
             match = re.search(rf"^Device\s*\[{task.node_number}\]\s+is assigned to device=([^\s]+)",
