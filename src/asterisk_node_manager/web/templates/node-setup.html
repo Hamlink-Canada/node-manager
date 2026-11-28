@@ -79,6 +79,20 @@
         <div class="form-text">{{ _('wizard_radio_interface_help') }}</div>
         {% if errors.get('interface') %}<div class="invalid-feedback d-block">{{ errors.interface }}</div>{% endif %}
       </div>
+      <div id="setup-usb-assignment" class="border rounded p-3 mb-3" data-assignments="{{ usb_assignments|tojson|forceescape }}" hidden>
+        <h3 class="h6">USB radio device</h3>
+        <input type="hidden" name="usb_devstr" id="setup-usb-devstr" value="{{ values.usb_devstr }}">
+        <input type="hidden" name="usb_serial" id="setup-usb-serial" value="{{ values.usb_serial }}">
+        <label class="form-label" for="setup-usb-device">Discovered device</label>
+        <select class="form-select" id="setup-usb-device"><option value="">Unassigned</option></select>
+        <div class="form-text" id="setup-usb-status">Choose from devices reported by the loaded Asterisk driver.</div>
+        <div id="setup-usb-conflict" class="mt-3" hidden>
+          <p class="mb-2" id="setup-usb-conflict-text"></p>
+          <label class="form-label" for="setup-usb-mode">Assignment</label>
+          <select class="form-select" id="setup-usb-mode"><option value="">Choose how to assign the device</option><option value="move">Move it here; leave its current node unassigned</option></select>
+          <input type="hidden" name="usb_assignment_action" id="setup-usb-action">
+        </div>
+      </div>
     </div>
   </section>
 
@@ -118,6 +132,16 @@
   const interfaceChoice = document.getElementById('interface-choice');
   const profileRadios = [...form.querySelectorAll('input[name="profile"]')];
   const interfaceSelect = document.getElementById('node-interface');
+  const usbPanel = document.getElementById('setup-usb-assignment');
+  const usbSelect = document.getElementById('setup-usb-device');
+  const usbStatus = document.getElementById('setup-usb-status');
+  const usbDevstr = document.getElementById('setup-usb-devstr');
+  const usbSerial = document.getElementById('setup-usb-serial');
+  const usbConflict = document.getElementById('setup-usb-conflict');
+  const usbMode = document.getElementById('setup-usb-mode');
+  const usbAction = document.getElementById('setup-usb-action');
+  let usbDevices = [];
+  let usbAssignments = {};
   let current = 0;
 
   const profileNames = {
@@ -138,7 +162,61 @@
 
   function refreshInterfaceChoice() {
     interfaceChoice.hidden = selectedProfile() === 'hub_no_radio';
+    usbPanel.hidden = selectedProfile() === 'hub_no_radio' || !['SimpleUSB', 'Radio'].includes(interfaceSelect.value);
+    if (!usbPanel.hidden) refreshUsbDevices();
   }
+
+  async function runUsb(driver, operation, nodeNumber) {
+    const response = await fetch('/api/live-operations', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ driver, operation, ...(nodeNumber ? { node_number: nodeNumber } : {}) }) });
+    let task = await response.json();
+    if (!response.ok) throw new Error(task.error || 'Could not queue device discovery.');
+    while (task.status === 'queued' || task.status === 'running') {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const poll = await fetch(`/api/live-operations/${task.task_id}`, { headers: { Accept: 'application/json' } });
+      task = await poll.json();
+    }
+    if (task.status !== 'succeeded') throw new Error(task.error || 'Device operation failed.');
+    return task.result || {};
+  }
+  async function refreshUsbDevices() {
+    const driver = interfaceSelect.value === 'SimpleUSB' ? 'simpleusb' : 'usbradio';
+    usbAssignments = JSON.parse(usbPanel.dataset.assignments || '{}')[driver] || [];
+    usbDevices = []; usbDevstr.value = ''; usbSerial.value = ''; usbMode.value = ''; usbAction.value = '';
+    usbConflict.hidden = true;
+    usbSelect.disabled = true; usbStatus.textContent = 'Reading devices from Asterisk…';
+    try {
+      const list = await runUsb(driver, 'list_devices');
+      const numbers = [...(list.output || '').matchAll(/Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)/g)]
+        .filter((match) => match[2] !== 'unassigned').map((match) => Number(match[1]));
+      usbDevices = [];
+      for (const number of numbers) {
+        try {
+          const detail = await runUsb(driver, 'read_settings', number);
+          const output = detail.output || '';
+          const devstr = output.match(/^Device String is (.+)$/im)?.[1]?.trim() || '';
+          const serial = output.match(/^Device Serial is (.+)$/im)?.[1]?.trim() || '';
+          if (devstr) usbDevices.push({ node: number, devstr, serial });
+        } catch (_) { /* Device may be outside the manager's configured nodes. */ }
+      }
+      usbSelect.replaceChildren(new Option('Unassigned', ''));
+      usbDevices.forEach((device) => usbSelect.add(new Option(`Node ${device.node} · ${device.devstr}${device.serial ? ` · S/N ${device.serial}` : ''}`, String(device.node))));
+      usbSelect.disabled = false;
+      usbStatus.textContent = usbDevices.length ? `${usbDevices.length} assigned device(s) found.` : 'No assigned driver devices found.';
+    } catch (error) { usbSelect.replaceChildren(new Option('Discovery unavailable', '')); usbStatus.textContent = `${error.message} The node can still be created without an assignment.`; }
+  }
+  usbSelect.addEventListener('change', () => {
+    const selected = usbDevices.find((device) => String(device.node) === usbSelect.value);
+    usbDevstr.value = selected?.devstr || ''; usbSerial.value = selected?.serial || '';
+    const serialOwners = selected?.serial ? usbAssignments.filter((item) => item.serial === selected.serial) : [];
+    const ownerRow = serialOwners.length === 1 ? serialOwners[0] : usbAssignments.find((item) => item.devstr === selected?.devstr);
+    const owner = ownerRow ? Number(ownerRow.node_number) : selected?.node;
+    const currentNode = Number(document.getElementById('node-number').value || 0);
+    usbConflict.hidden = !selected || owner === currentNode;
+    if (!usbConflict.hidden) document.getElementById('setup-usb-conflict-text').textContent = `This device is currently assigned to Node ${owner}.`;
+    if (usbConflict.hidden) { usbMode.value = ''; usbAction.value = ''; }
+  });
+  usbMode.addEventListener('change', () => { usbAction.value = usbMode.value; });
 
   function refreshReview() {
     const id = document.getElementById('node-number').value;
@@ -190,8 +268,12 @@
     if (current === steps.length - 1) refreshReview();
   }));
   interfaceSelect.addEventListener('change', refreshReview);
+  interfaceSelect.addEventListener('change', refreshInterfaceChoice);
   form.addEventListener('input', refreshReview);
   form.addEventListener('submit', (event) => {
+    if (!usbPanel.hidden && !usbConflict.hidden && !usbMode.value) {
+      event.preventDefault(); showStep(1); usbMode.focus(); usbMode.reportValidity(); return;
+    }
     for (let i = 0; i < steps.length; i += 1) {
       const invalid = [...steps[i].querySelectorAll('input, select')]
         .find((control) => !control.checkValidity());

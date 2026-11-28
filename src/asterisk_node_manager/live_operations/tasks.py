@@ -214,6 +214,7 @@ class LiveTaskQueue:
                 f"Rx Level currently set to {values['rxlevel']}\n"
                 f"Rx Squelch currently set to {values['rxsquelch']}\n"
                 f"Tx Voice Level currently set to {values['txvoice']}\n"
+                f"Aux Voice Level currently set to {values['auxvoice']}\n"
                 f"Tx Tone Level currently set to {values['txtone']}\n"
                 f"Current tx limiter setpoint: {values['txslimsp']}"
             )}

@@ -146,6 +146,10 @@ def node_field_groups(node_number: int, settings: dict[str, str], locale: str = 
             by_name[group_id] = group
             groups.append(group)
         key = definition["key"]
+        # Physical USB identity is managed by the constrained device selector,
+        # not as independently editable text fields.
+        if interface and key in {"devstr", "serial"}:
+            continue
         interface_prefix = {"SimpleUSB": "simpleusb", "Radio": "usbradio"}.get(interface)
         form_key = f"{interface_prefix}_{key}" if interface_prefix else key
         default = (defaults or {}).get(form_key, definition.get("default", ""))
