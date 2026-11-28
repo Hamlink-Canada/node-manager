@@ -37,6 +37,8 @@ class TaskRequest:
     setting: str | None
     value: object
     confirm_transmit: bool = False
+    expected_devstr: str | None = None
+    expected_serial: str | None = None
 
 
 class LiveTaskQueue:
@@ -71,7 +73,8 @@ class LiveTaskQueue:
 
     def submit(self, actor: str, driver: str, operation: str, node_number: int | None,
                device: str | None, setting: str | None, value: object,
-               confirm_transmit: bool = False) -> dict:
+               confirm_transmit: bool = False, expected_devstr: str | None = None,
+               expected_serial: str | None = None) -> dict:
         if driver == "usbradio" and operation == "set_value" \
                 and setting in {"txvoice", "txtone"} and not confirm_transmit:
             raise OperationError("confirm_transmit is required because this setting keys the transmitter.")
@@ -90,7 +93,7 @@ class LiveTaskQueue:
             "_updated_monotonic": now,
         }
         task = TaskRequest(task_id, actor, driver, operation, node_number, device, setting, value,
-                           confirm_transmit)
+                           confirm_transmit, expected_devstr, expected_serial)
         with self._lock:
             try:
                 self._queue.put_nowait(task)
@@ -125,12 +128,19 @@ class LiveTaskQueue:
             self._audit("started", record)
             try:
                 if self.demo_mode:
+                    if task.operation == "set_value" and task.expected_devstr is not None:
+                        identity = self._mock(replace(task, operation="read_settings"))
+                        self._verify_identity(task, identity.get("output", ""))
                     result = self._mock(task)
                     result["simulated"] = True
                 else:
                     if task.operation in {"read_settings", "set_value"} \
                             and self.binding_validator is not None:
                         self.binding_validator(task)
+                    if task.operation == "set_value" and task.expected_devstr is not None:
+                        identity = execute_operation(self.asterisk_socket, task.driver,
+                                                     "read_settings", task.node_number, task.device)
+                        self._verify_identity(task, identity.get("output", ""))
                     if task.driver == "asterisk" and task.operation == "query":
                         result = execute_asterisk_query(self.asterisk_socket, task.setting or "")
                     else:
@@ -183,6 +193,22 @@ class LiveTaskQueue:
                     "Device [1001] is assigned to device=unassigned card=-1"
                 )}
             return {"output": "Device [1002] is assigned to device=hw:3,0 card=3"}
+        if task.operation == "discover_inventory":
+            listing = self._mock(replace(task, operation="list_devices"))["output"]
+            devices = []
+            for match in re.finditer(r"^Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)",
+                                     listing, re.MULTILINE):
+                if match.group(2) == "unassigned":
+                    continue
+                number = int(match.group(1))
+                detail = self._mock(replace(task, operation="read_settings", node_number=number,
+                                            device=str(number)))["output"]
+                devstr = re.search(r"^Device String is (.+)$", detail, re.MULTILINE | re.IGNORECASE)
+                serial = re.search(r"^Device Serial is (.+)$", detail, re.MULTILINE | re.IGNORECASE)
+                devices.append({"node": number,
+                                "devstr": devstr.group(1).strip() if devstr else match.group(2),
+                                "serial": serial.group(1).strip() if serial else ""})
+            return {"devices": devices}
         if task.operation == "discover_device":
             listing = self._mock(replace(task, operation="list_devices"))
             match = re.search(rf"^Device\s*\[{task.node_number}\]\s+is assigned to device=([^\s]+)",
@@ -259,6 +285,18 @@ class LiveTaskQueue:
             "txslimsp": f"Current tx limiter setpoint: {task.value}",
         }
         return {"output": outputs[setting]}
+
+    @staticmethod
+    def _verify_identity(task: TaskRequest, output: str) -> None:
+        devstr = re.search(r"^Device String is (.+)$", output, re.MULTILINE | re.IGNORECASE)
+        serial = re.search(r"^Device Serial is (.+)$", output, re.MULTILINE | re.IGNORECASE)
+        current_devstr = devstr.group(1).strip() if devstr else ""
+        current_serial = serial.group(1).strip() if serial else ""
+        if (current_devstr != task.expected_devstr or
+                current_serial != (task.expected_serial or "")):
+            raise OperationError(
+                "The radio identity changed after it was read. Read current settings again before tuning."
+            )
 
     def _initial_demo_values(self, driver: str, device: str) -> dict[str, int]:
         """Return a complete per-device baseline for a demo driver."""

@@ -12,7 +12,7 @@ from .queries import execute_query
 
 
 DRIVERS = {"simpleusb": SimpleUSBOperations, "usbradio": USBRadioOperations}
-OPERATIONS = {"list_devices", "discover_device", "read_settings", "read_signal", "set_value", "reload_driver"}
+OPERATIONS = {"list_devices", "discover_device", "discover_inventory", "read_settings", "read_signal", "set_value", "reload_driver"}
 
 
 def operation_names() -> dict[str, tuple[str, ...]]:
@@ -26,12 +26,28 @@ def execute_operation(asterisk_socket: Path, driver: str, operation: str,
         raise OperationError("driver must be 'simpleusb' or 'usbradio'.")
     if operation not in OPERATIONS:
         raise OperationError(
-            "operation must be list_devices, discover_device, read_settings, read_signal, set_value, or reload_driver."
+            "operation must be list_devices, discover_device, discover_inventory, read_settings, read_signal, set_value, or reload_driver."
         )
     cli = AsteriskSocket(asterisk_socket)
     implementation = DRIVERS[driver](cli)
     if operation == "list_devices":
         return {"output": implementation.list_devices()}
+    if operation == "discover_inventory":
+        listing = implementation.list_devices()
+        devices = []
+        for match in re.finditer(r"^Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)",
+                                 listing, re.MULTILINE):
+            if match.group(2) == "unassigned":
+                continue
+            assigned_node = int(match.group(1))
+            output = implementation.read_settings(
+                OperationContext(assigned_node, str(assigned_node)))
+            devstr = re.search(r"^Device String is (.+)$", output, re.MULTILINE | re.IGNORECASE)
+            serial = re.search(r"^Device Serial is (.+)$", output, re.MULTILINE | re.IGNORECASE)
+            devices.append({"node": assigned_node,
+                            "devstr": devstr.group(1).strip() if devstr else match.group(2),
+                            "serial": serial.group(1).strip() if serial else ""})
+        return {"devices": devices}
     if operation == "reload_driver":
         return {"output": implementation.reload_driver()}
     validated_node = validate_node_number(node_number)
@@ -41,7 +57,10 @@ def execute_operation(asterisk_socket: Path, driver: str, operation: str,
                                listing, re.MULTILINE)
         if assignment is None or assignment.group(1) == "unassigned":
             raise OperationError(f"Node {validated_node} has no assigned {driver} device.")
-        return {"output": implementation.read_settings(OperationContext(validated_node, str(validated_node)))}
+        output = implementation.read_settings(OperationContext(validated_node, str(validated_node)))
+        identity_lines = [line for line in output.splitlines()
+                          if re.match(r"^(?:Active radio interface|Device String|Device Serial|Card)\b", line, re.IGNORECASE)]
+        return {"output": "\n".join(identity_lines)}
     if not isinstance(device, str) or not device:
         raise OperationError("The configured interface device could not be resolved for this Node Number.")
     context = OperationContext(validated_node, device)

@@ -83,7 +83,7 @@
         <h3 class="h6">USB radio device</h3>
         <input type="hidden" name="usb_devstr" id="setup-usb-devstr" value="{{ values.usb_devstr }}">
         <input type="hidden" name="usb_serial" id="setup-usb-serial" value="{{ values.usb_serial }}">
-        <input type="hidden" name="usb_inventory" id="setup-usb-inventory" value="[]">
+        <input type="hidden" name="usb_inventory_token" id="setup-usb-inventory" value="{{ values.usb_inventory_token }}">
         <label class="form-label" for="setup-usb-device">Discovered device</label>
         <select class="form-select" id="setup-usb-device"><option value="">Unassigned</option></select>
         <div class="form-text" id="setup-usb-status">Choose from devices reported by the loaded Asterisk driver.</div>
@@ -147,6 +147,8 @@
   let usbDevices = [];
   let usbAssignments = {};
   let refreshGeneration = 0;
+  let identityDriver = interfaceSelect.value === 'SimpleUSB' || interfaceSelect.value === 'Radio'
+    ? interfaceSelect.value : '';
   let current = 0;
 
   const profileNames = {
@@ -182,7 +184,7 @@
       task = await poll.json();
     }
     if (task.status !== 'succeeded') throw new Error(task.error || 'Device operation failed.');
-    return task.result || {};
+    return { ...(task.result || {}), inventory_token: task.inventory_token || '' };
   }
   async function refreshUsbDevices() {
     const generation = ++refreshGeneration;
@@ -192,26 +194,14 @@
     const preservedAction = usbAction.value;
     const preservedOwner = usbOwner.value;
     usbAssignments = JSON.parse(usbPanel.dataset.assignments || '{}')[driver] || [];
-    usbDevices = []; usbInventory.value = '[]'; usbMode.value = preservedAction; usbAction.value = preservedAction;
+    usbDevices = []; usbInventory.value = ''; usbMode.value = preservedAction; usbAction.value = preservedAction;
     usbConflict.hidden = true;
     usbSelect.disabled = true; usbStatus.textContent = 'Reading devices from Asterisk…';
     try {
-      const list = await runUsb(driver, 'list_devices');
-      const numbers = [...(list.output || '').matchAll(/Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)/g)]
-        .filter((match) => match[2] !== 'unassigned').map((match) => Number(match[1]));
-      const discovered = [];
-      for (const number of numbers) {
-        try {
-          const detail = await runUsb(driver, 'discover_device', number);
-          const output = detail.output || '';
-          const devstr = output.match(/^Device String is (.+)$/im)?.[1]?.trim() || '';
-          const serial = output.match(/^Device Serial is (.+)$/im)?.[1]?.trim() || '';
-          if (devstr) discovered.push({ node: number, devstr, serial });
-        } catch (_) { /* Device may be outside the manager's configured nodes. */ }
-      }
+      const inventory = await runUsb(driver, 'discover_inventory');
       if (generation !== refreshGeneration || driver !== (interfaceSelect.value === 'SimpleUSB' ? 'simpleusb' : 'usbradio')) return;
-      usbDevices = discovered;
-      usbInventory.value = JSON.stringify(usbDevices);
+      usbDevices = Array.isArray(inventory.devices) ? inventory.devices : [];
+      usbInventory.value = inventory.inventory_token;
       usbSelect.replaceChildren(new Option('Unassigned', ''));
       usbDevices.forEach((device) => usbSelect.add(new Option(`Node ${device.node} · ${device.devstr}${device.serial ? ` · S/N ${device.serial}` : ''}`, String(device.node))));
       let restored = usbDevices.find((device) => preservedDevstr && device.devstr === preservedDevstr);
@@ -311,8 +301,17 @@
     refreshInterfaceChoice();
     if (current === steps.length - 1) refreshReview();
   }));
-  interfaceSelect.addEventListener('change', refreshReview);
-  interfaceSelect.addEventListener('change', refreshInterfaceChoice);
+  interfaceSelect.addEventListener('change', () => {
+    const nextIdentityDriver = interfaceSelect.value === 'SimpleUSB' || interfaceSelect.value === 'Radio'
+      ? interfaceSelect.value : '';
+    if (nextIdentityDriver !== identityDriver) {
+      usbDevstr.value = ''; usbSerial.value = ''; usbInventory.value = '';
+      usbMode.value = ''; usbAction.value = ''; usbOwner.value = '';
+      identityDriver = nextIdentityDriver;
+    }
+    refreshReview();
+    refreshInterfaceChoice();
+  });
   form.addEventListener('input', refreshReview);
   form.addEventListener('submit', (event) => {
     if (!usbPanel.hidden && !usbConflict.hidden && !usbMode.value) {
