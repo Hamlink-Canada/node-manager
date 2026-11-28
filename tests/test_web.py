@@ -198,6 +198,7 @@ def test_writer_can_save_dns_peer_while_holding_database_write_lock(monkeypatch,
 
 def test_dns_worker_retries_generation_until_pending_change_is_published(monkeypatch, tmp_path):
     from asterisk_node_manager import web
+    from contextlib import contextmanager
 
     class StopAfterTwoWaits:
         waits = 0
@@ -213,8 +214,21 @@ def test_dns_worker_retries_generation_until_pending_change_is_published(monkeyp
     monkeypatch.setattr(web, "refresh_dns_mappings",
                         lambda _database: next(refresh_results))
     generation_attempts = []
+    lock_held = False
+
+    @contextmanager
+    def write_lock(_database):
+        nonlocal lock_held
+        lock_held = True
+        try:
+            yield
+        finally:
+            lock_held = False
+
+    monkeypatch.setattr(web, "database_write_lock", write_lock)
 
     def request_generation(_settings):
+        assert lock_held
         generation_attempts.append(True)
         if len(generation_attempts) == 1:
             raise OSError("temporary writer failure")

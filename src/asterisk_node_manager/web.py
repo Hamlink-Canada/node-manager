@@ -1001,7 +1001,8 @@ def _peer_dns_refresh_worker(settings: Settings, stopping: threading.Event) -> N
         try:
             pending.update(refresh_dns_mappings(settings.database))
             if pending:
-                _request_generation(settings)
+                with database_write_lock(settings.database):
+                    _request_generation(settings)
                 # Do not reload Asterisk here. Revisit automatic reload and its
                 # permission boundary when ADR 0016 is implemented.
                 logger.info("Published peer DNS changes for Node IDs: %s",

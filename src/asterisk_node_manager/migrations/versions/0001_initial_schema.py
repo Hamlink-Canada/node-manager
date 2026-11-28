@@ -22,6 +22,7 @@ def upgrade() -> None:
     sa.Column('host', sa.String(length=253), nullable=False),
     sa.Column('port', sa.Integer(), nullable=True),
     sa.Column('resolved_address', sa.String(length=64), nullable=True),
+    sa.Column('refresh_version', sa.Integer(), server_default='0', nullable=False),
     sa.Column('last_checked_at', sa.DateTime(), nullable=True),
     sa.Column('last_success_at', sa.DateTime(), nullable=True),
     sa.Column('last_error', sa.Text(), nullable=True),

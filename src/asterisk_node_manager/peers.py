@@ -77,6 +77,7 @@ def refresh_dns_mappings_unlocked(database: str | Path) -> set[str]:
         for mapping in mappings:
             if not mapping.is_dns:
                 continue
+            mapping.refresh_version += 1
             mapping.last_checked_at = now
             try:
                 address = resolve_hostname(mapping.host)
@@ -98,26 +99,28 @@ def refresh_dns_mappings_unlocked(database: str | Path) -> set[str]:
 def refresh_dns_mappings(database: str | Path) -> set[str]:
     """Resolve DNS without the write lock, then apply results for unchanged hosts."""
     with session_factory(database)() as session:
-        snapshot = [(mapping.node_id, mapping.host)
+        snapshot = [(mapping.node_id, mapping.host, mapping.refresh_version)
                     for mapping in session.scalars(select(PeerMapping).order_by(
                         PeerMapping.node_id)).all() if mapping.is_dns]
 
     results = []
-    for node_id, host in snapshot:
+    for node_id, host, refresh_version in snapshot:
         try:
-            results.append((node_id, host, resolve_hostname(host), None))
+            results.append((node_id, host, refresh_version, resolve_hostname(host), None))
         except (OSError, socket.gaierror) as error:
             message = str(error)[:1000] or error.__class__.__name__
-            results.append((node_id, host, None, message))
+            results.append((node_id, host, refresh_version, None, message))
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     changed: set[str] = set()
     with database_write_lock(database):
         with session_factory(database).begin() as session:
-            for node_id, host, address, error in results:
+            for node_id, host, refresh_version, address, error in results:
                 mapping = session.get(PeerMapping, node_id)
-                if mapping is None or mapping.host != host or not mapping.is_dns:
+                if (mapping is None or mapping.host != host or not mapping.is_dns
+                        or mapping.refresh_version != refresh_version):
                     continue
+                mapping.refresh_version += 1
                 mapping.last_checked_at = now
                 if error is not None:
                     if mapping.last_error != error:

@@ -97,6 +97,7 @@ class PeerMapping(Base):
     host = Column(String(253), nullable=False)
     port = Column(Integer, nullable=True)
     resolved_address = Column(String(64), nullable=True)
+    refresh_version = Column(Integer, nullable=False, default=0, server_default="0")
     last_checked_at = Column(DateTime, nullable=True)
     last_success_at = Column(DateTime, nullable=True)
     last_error = Column(Text, nullable=True)
