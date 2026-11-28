@@ -12,7 +12,8 @@
   <input type="hidden" id="usb-devstr" name="{{ 'simpleusb_devstr' if usb_driver == 'simpleusb' else 'usbradio_devstr' }}" value="{{ usb_devstr }}">
   <input type="hidden" id="usb-serial" name="{{ 'simpleusb_serial' if usb_driver == 'simpleusb' else 'usbradio_serial' }}" value="{{ usb_serial }}">
   <input type="hidden" id="usb-inventory" name="usb_inventory" value="{{ usb_inventory|default('[]') }}">
-  <input type="hidden" name="usb_assignment_action" id="usb-assignment-action" value="">
+  <input type="hidden" name="usb_assignment_action" id="usb-assignment-action" value="{{ usb_assignment_action|default('') }}">
+  <input type="hidden" name="usb_assignment_owner" id="usb-assignment-owner" value="{{ usb_assignment_owner|default('') }}">
   <section class="card shadow-sm mb-4" id="usb-device-panel" data-driver="{{ usb_driver }}" data-node-number="{{ node_number }}" data-current-devstr="{{ usb_devstr }}" data-current-serial="{{ usb_serial }}" data-assignments="{{ usb_assignments|tojson|forceescape }}" data-can-write="{{ 'true' if can_write else 'false' }}">
     <div class="card-header bg-white py-3"><h2 class="h5 mb-0">USB radio device and live tuning</h2></div>
     <div class="card-body">
@@ -132,6 +133,7 @@
   const settingsButton = document.getElementById('usb-read-settings');
   const applyButton = document.getElementById('usb-apply-tuning');
   const cancelButton = document.getElementById('usb-cancel-tuning');
+  const reloadButton = document.getElementById('usb-reload-driver');
   const tuningStatus = document.getElementById('usb-tuning-status');
   const canWrite = panel.dataset.canWrite === 'true';
   let devices = [];
@@ -225,7 +227,12 @@
     const selected = devices.find((item) => String(item.node) === deviceSelect.value);
     if (!selected) {
       assignRow.hidden = true;
-      if (deviceChangedByUser) { devstrField.value = ''; serialField.value = ''; }
+      if (deviceChangedByUser) {
+        devstrField.value = ''; serialField.value = '';
+        document.getElementById('usb-assignment-owner').value = '';
+        document.getElementById('usb-assignment-action').value = '';
+        mode.value = '';
+      }
       return;
     }
     devstrField.value = selected.devstr;
@@ -238,14 +245,28 @@
     if (owner !== ownerNode) {
       document.getElementById('usb-assignment-message').textContent = `This device is currently assigned to Node ${owner}.`;
       assignRow.hidden = false;
+      const ownerField = document.getElementById('usb-assignment-owner');
+      if (!['move', 'swap'].includes(document.getElementById('usb-assignment-action').value)) {
+        ownerField.value = String(owner);
+      }
       mode.dataset.owner = String(owner);
     } else {
       assignRow.hidden = true;
       mode.value = '';
+      document.getElementById('usb-assignment-owner').value = '';
     }
   }
-  deviceSelect.addEventListener('change', () => { deviceChangedByUser = true; updateSelection(); });
-  mode.addEventListener('change', () => { document.getElementById('usb-assignment-action').value = mode.value; });
+  deviceSelect.addEventListener('change', () => {
+    deviceChangedByUser = true;
+    document.getElementById('usb-assignment-action').value = '';
+    document.getElementById('usb-assignment-owner').value = '';
+    mode.value = '';
+    updateSelection();
+  });
+  mode.addEventListener('change', () => {
+    document.getElementById('usb-assignment-action').value = mode.value;
+    document.getElementById('usb-assignment-owner').value = mode.value ? mode.dataset.owner || '' : '';
+  });
   document.getElementById('usb-device-refresh').addEventListener('click', listDevices);
   document.querySelector('form').addEventListener('submit', (event) => {
     if (!assignRow.hidden && !mode.value) { event.preventDefault(); mode.focus(); mode.reportValidity(); }
@@ -309,6 +330,8 @@
         !window.confirm('This change can key the transmitter and send a 1 kHz test tone for about five seconds. Continue?')) return;
     applying = true;
     applyButton.disabled = true;
+    reloadButton.disabled = true;
+    try {
     const outcomes = await Promise.all(changed.map(async (control) => {
       const setting = control.dataset.setting;
       const resultEl = document.getElementById(`tune-result-${setting}`);
@@ -326,6 +349,10 @@
     applying = false;
     applyButton.disabled = !controls.some((item) => item.value !== initialValues[item.dataset.setting]);
     cancelButton.disabled = applyButton.disabled;
+    } finally {
+      applying = false;
+      reloadButton.disabled = false;
+    }
   });
   cancelButton.addEventListener('click', () => {
     controls.forEach((control) => {
@@ -335,7 +362,7 @@
     applyButton.disabled = true; cancelButton.disabled = true;
     tuningStatus.textContent = 'Unsent slider edits discarded.';
   });
-  document.getElementById('usb-reload-driver').addEventListener('click', async (event) => {
+  reloadButton.addEventListener('click', async (event) => {
     if (!window.confirm('Reload this channel driver? Saved configuration will be reapplied and unsaved live tuning may be lost.')) return;
     const button = event.currentTarget; button.disabled = true;
     tuningStatus.textContent = 'Reloading the channel driver…';

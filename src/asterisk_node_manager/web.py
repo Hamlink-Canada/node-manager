@@ -113,13 +113,29 @@ def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form) -
         abort(409, "This radio identity is already assigned more than once. Resolve the existing conflict first.")
     owner = owners[0]
     action = form.get("usb_assignment_action", "")
+    try:
+        confirmed_owner = int(form.get("usb_assignment_owner", ""))
+    except (TypeError, ValueError):
+        confirmed_owner = None
+    if confirmed_owner != owner.node_number:
+        abort(409, "The radio assignment changed while this form was open. Refresh the device list and confirm the new owner.")
     if action not in {"move", "swap"}:
         abort(409, f"This radio is assigned to Node {owner.node_number}. Choose Move or Swap to continue.")
     owner_settings = getattr(owner, settings_attr)
     old_id = current_settings.devstr if current_settings else ""
     old_serial = current_settings.serial if current_settings else ""
-    if action == "swap" and (not old_id and not old_serial):
-        abort(409, "Swap requires this node to have an assigned radio. Choose Move instead.")
+    has_active_same_driver_assignment = bool(
+        current_settings and (node.rxchannel or "").startswith(current_prefix) and
+        (old_id or old_serial)
+    )
+    if action == "swap" and not has_active_same_driver_assignment:
+        abort(409, "Swap requires this node to have an active assignment for the same driver. Choose Move instead.")
+    if action == "swap" and old_id and any(
+            other.id not in {node.id, owner.id} and
+            (other.rxchannel or "").startswith(current_prefix) and
+            getattr(other, settings_attr) and getattr(other, settings_attr).devstr == old_id
+            for other in candidates):
+        abort(409, "This node's current device is already assigned elsewhere. Resolve that conflict before swapping.")
     if action == "move":
         owner_settings.devstr = ""
         owner_settings.serial = ""
@@ -516,6 +532,8 @@ def create_app(settings: Settings | None = None) -> Flask:
             "interface": request.form.get("interface", "SimpleUSB"),
             "usb_devstr": request.form.get("usb_devstr", "").strip(),
             "usb_serial": request.form.get("usb_serial", "").strip(),
+            "usb_assignment_action": request.form.get("usb_assignment_action", ""),
+            "usb_assignment_owner": request.form.get("usb_assignment_owner", ""),
         }
         errors = {}
         if request.method == "POST":
@@ -693,6 +711,8 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    can_write=True, errors=errors,
                                    usb_driver=error_usb_driver,
                                    usb_inventory=request.form.get("usb_inventory", "[]"),
+                                   usb_assignment_action=request.form.get("usb_assignment_action", ""),
+                                   usb_assignment_owner=request.form.get("usb_assignment_owner", ""),
                                    usb_devstr=request.form.get(error_usb_prefix + "devstr", existing.get(error_usb_prefix + "devstr", "")),
                                    usb_serial=request.form.get(error_usb_prefix + "serial", existing.get(error_usb_prefix + "serial", "")),
                                    usb_conflicts=assignment_conflicts.get(error_usb_driver, []),
