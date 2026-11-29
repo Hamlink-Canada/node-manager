@@ -8,6 +8,10 @@ import platform
 import re
 import socket
 import subprocess
+import selectors
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -25,6 +29,10 @@ LOG_UNITS = {
     "asterisk": "asterisk.service",
     "node-manager": "asterisk-node-manager.service",
 }
+LOG_OUTPUT_MAX_BYTES = 2 * 1024 * 1024
+CONNECTIVITY_TIMEOUT_SECONDS = 2
+_CONNECTIVITY_WORKERS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="diagnostic-connectivity")
+_CONNECTIVITY_CAPACITY = threading.BoundedSemaphore(8)
 
 
 def system_overview(asterisk_version: str = "Unavailable") -> dict:
@@ -60,44 +68,104 @@ def read_service_log(source: str, window: str) -> str:
     if mode == "lines":
         command.extend(("--lines", str(amount)))
     else:
-        command.extend(("--since", f"{amount} minutes ago"))
+        command.extend(("--since", f"{amount} minutes ago", "--lines", "2000"))
     try:
-        result = subprocess.run(command, check=False, capture_output=True, text=True,
-                                timeout=8, shell=False)
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   shell=False)
+        output = bytearray()
+        truncated = False
+        deadline = time.monotonic() + 8
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, 8)
+                if not selector.select(remaining):
+                    raise subprocess.TimeoutExpired(command, 8)
+                chunk = os.read(process.stdout.fileno(), min(65536, LOG_OUTPUT_MAX_BYTES + 1 - len(output)))
+                if not chunk:
+                    selector.unregister(process.stdout)
+                    break
+                output.extend(chunk)
+                if len(output) > LOG_OUTPUT_MAX_BYTES:
+                    truncated = True
+                    process.terminate()
+                    break
+        try:
+            returncode = process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
     except (OSError, subprocess.TimeoutExpired) as error:
+        if "process" in locals() and process.poll() is None:
+            process.kill()
+            process.wait()
         raise OSError("Service logs could not be read. Check read-only journal access.") from error
-    if result.returncode:
-        detail = result.stderr.strip().splitlines()
-        raise OSError(detail[-1] if detail else "Service logs could not be read.")
-    return result.stdout
+    if returncode and not truncated:
+        raise OSError("Service logs could not be read.")
+    text = bytes(output[:LOG_OUTPUT_MAX_BYTES]).decode("utf-8", errors="replace")
+    if truncated:
+        text += "\n[Output truncated at 2 MiB.]\n"
+    return text
 
 
 def connectivity_checks(networks: list) -> list[dict[str, str]]:
     """Resolve configured DNS and registration targets without accepting user hosts."""
-    checks: list[dict[str, str]] = []
+    targets: list[tuple[str, str, str, int | None]] = []
     seen: set[tuple[str, str, int | None]] = set()
     for network in networks:
         name = getattr(network, "name", "Network")
         dns_domain = (getattr(network, "dns_node_domain", None) or "").strip()
         if dns_domain:
-            _check_target(checks, seen, name, "DNS domain", dns_domain, None)
+            _add_target(targets, seen, name, "DNS domain", dns_domain, None)
         iax_host = (getattr(network, "iax_registration_server", None) or "").strip()
         if iax_host:
-            _check_target(checks, seen, name, "IAX registration", iax_host,
-                          getattr(network, "iax_registration_port", None))
+            _add_target(targets, seen, name, "IAX registration", iax_host,
+                        getattr(network, "iax_registration_port", None))
         http_server = (getattr(network, "http_registration_server", None) or "").strip()
         if http_server:
             host, port = _http_target(http_server)
             if host:
-                _check_target(checks, seen, name, "HTTP registration", host, port)
+                _add_target(targets, seen, name, "HTTP registration", host, port)
+    futures = []
+    for target in targets:
+        if not _CONNECTIVITY_CAPACITY.acquire(blocking=False):
+            futures.append(None)
+            continue
+        try:
+            future = _CONNECTIVITY_WORKERS.submit(_resolve_target, target[1], target[2], target[3])
+        except Exception:
+            _CONNECTIVITY_CAPACITY.release()
+            raise
+        future.add_done_callback(lambda _future: _CONNECTIVITY_CAPACITY.release())
+        futures.append(future)
+    deadline = time.monotonic() + CONNECTIVITY_TIMEOUT_SECONDS
+    checks = []
+    for target, future in zip(targets, futures):
+        name, kind, host, _port = target
+        if future is None:
+            checks.append({"network": name, "kind": kind, "target": host,
+                           "result": "Lookup skipped (resolver capacity reached)"})
+            continue
+        try:
+            result = future.result(timeout=max(0, deadline - time.monotonic()))
+        except TimeoutError:
+            result = "Lookup timed out (2 second limit)"
+        checks.append({"network": name, "kind": kind, "target": host, "result": result})
     return checks
 
 
-def _check_target(checks, seen, network_name, kind, host, port):
+def _add_target(targets, seen, network_name, kind, host, port):
     key = (kind, host.lower(), port)
     if key in seen:
         return
     seen.add(key)
+    targets.append((network_name, kind, host, port))
+
+
+def _resolve_target(kind, host, port):
     try:
         results = socket.getaddrinfo(host, port or 0, type=socket.SOCK_STREAM)
         addresses = list(dict.fromkeys(item[4][0] for item in results))
@@ -110,7 +178,7 @@ def _check_target(checks, seen, network_name, kind, host, port):
                 status += f"; TCP connection failed ({error.__class__.__name__})"
     except OSError as error:
         status = f"Lookup failed ({error.__class__.__name__})"
-    checks.append({"network": network_name, "kind": kind, "target": host, "result": status})
+    return status
 
 
 def _http_target(value: str) -> tuple[str | None, int | None]:
@@ -142,7 +210,8 @@ def _os_release() -> dict[str, str]:
         for line in Path("/etc/os-release").read_text().splitlines():
             match = re.fullmatch(r'([A-Z0-9_]+)=(?:"(.*)"|(.*))', line)
             if match:
-                result[match.group(1)] = (match.group(2) or match.group(3)).strip()
+                result[match.group(1)] = (match.group(2) if match.group(2) is not None
+                                          else match.group(3) or "").strip()
     except OSError:
         pass
     return result

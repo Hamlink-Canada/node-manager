@@ -241,6 +241,14 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 values, custom = _expand_asterisk_templates(values, custom)
             if filename == "modules.conf":
                 active_module_actions = {
+                    "app_rpt.so": "require" if nodes else None,
+                    "bridge_softmix.so": "require" if nodes else None,
+                    "chan_bridge_media.so": "require" if nodes else None,
+                    "chan_iax2.so": "require" if nodes or peer_mappings else None,
+                    "res_curl.so": "require" if any(network.http_registration_server
+                                                       for network in session.scalars(select(Network))) else None,
+                    "res_rpt_http_registrations.so": "require" if any(
+                        network.http_registration_server for network in session.scalars(select(Network))) else None,
                     "chan_simpleusb.so": "load" if any(
                         node_config_values(node, node_defaults)["rxchannel"].startswith("SimpleUSB/")
                         for node in nodes) else "noload",
@@ -261,9 +269,13 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                     if directive.is_deleted:
                         continue
                     module = directive.effective_module
-                    action = (active_module_actions.get(module, directive.effective_action)
-                              if directive.is_default and not directive.is_custom
-                              else directive.effective_action)
+                    required_action = active_module_actions.get(module)
+                    if required_action and required_action != "noload":
+                        action = required_action
+                    elif directive.is_default and not directive.is_custom:
+                        action = required_action or directive.effective_action
+                    else:
+                        action = directive.effective_action
                     custom.append(SimpleNamespace(
                         section=directive.section, line_number=directive.line_number,
                         content=f"{action} => {module}"))

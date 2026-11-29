@@ -14,7 +14,7 @@
       <div class="card-body">
         <dl class="row mb-0">
           <dt class="col-sm-3">Node Manager</dt><dd class="col-sm-9">{{ system.node_manager_version }}</dd>
-          <dt class="col-sm-3">Asterisk</dt><dd class="col-sm-9">{{ system.asterisk_version }}</dd>
+          <dt class="col-sm-3">Asterisk</dt><dd class="col-sm-9" data-asterisk-version data-version-task="{{ version_task_id or '' }}">{{ system.asterisk_version }}</dd>
           <dt class="col-sm-3">Operating system</dt><dd class="col-sm-9">{{ system.operating_system }}</dd>
           <dt class="col-sm-3">Python</dt><dd class="col-sm-9">{{ system.python_version }}</dd>
           <dt class="col-sm-3">Uptime</dt><dd class="col-sm-9">{{ system.uptime }}</dd>

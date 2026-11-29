@@ -100,4 +100,5 @@ def execute_asterisk_control(asterisk_socket: Path, operation: str) -> dict[str,
     command = ASTERISK_CONTROL_COMMANDS.get(operation)
     if command is None:
         raise OperationError("Choose a supported Asterisk control operation.")
-    return {"output": AsteriskSocket(asterisk_socket).run(command)}
+    return {"output": AsteriskSocket(asterisk_socket).run(
+        command, allow_empty_response=operation == "reload_config")}

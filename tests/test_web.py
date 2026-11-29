@@ -250,7 +250,7 @@ def test_writer_can_save_dns_peer_while_holding_database_write_lock(monkeypatch,
     upgrade_database(settings.database)
     monkeypatch.setattr("asterisk_node_manager.peers.resolve_hostname",
                         lambda _hostname: "192.0.2.15")
-    monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings: None)
+    monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings, **_kwargs: None)
     app = create_app(settings)
     app.config.update(TESTING=True)
     client = app.test_client()
@@ -301,7 +301,7 @@ def test_dns_worker_retries_generation_until_pending_change_is_published(monkeyp
 
     monkeypatch.setattr(web, "database_write_lock", write_lock)
 
-    def request_generation(_settings):
+    def request_generation(_settings, **_kwargs):
         assert lock_held
         generation_attempts.append(True)
         if len(generation_attempts) == 1:
@@ -346,7 +346,7 @@ def test_profile_availability_is_read_only_dynaconf_configuration(tmp_path):
     client.post("/login")
 
     assert client.get("/networks").status_code == 404
-    assert client.get("/settings").status_code == 404
+    assert client.get("/settings").status_code == 200
     assert b'id="networksMenu"' not in client.get("/").data
     assert client.post("/settings", data={"network_profiles_enabled": "true"}).status_code == 404
     assert client.post("/settings/network-selection", data={"enabled": "true"}).status_code == 404
@@ -686,7 +686,7 @@ def test_file_database_restore_replaces_database_and_allows_a_later_write(monkey
     try:
         with sessions.begin() as db:
             db.add(Node(node_number=9081, name="Later node"))
-        monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings: None)
+        monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings, **_kwargs: None)
         app = create_app(settings)
         app.config.update(TESTING=True)
         client = app.test_client()
@@ -998,8 +998,8 @@ def test_network_selection_setting_saves_true_value_and_readonly_page_is_safe(tm
     assert b"Download backup" not in client.get("/").data
     assert b"Network profiles" in client.get("/").data
     assert client.get("/networks").status_code == 200
-    assert client.get("/settings").status_code == 404
-    assert b'href="/settings"' not in client.get("/").data
+    assert client.get("/settings").status_code == 200
+    assert b'href="/settings"' in client.get("/").data
     assert client.post("/settings", data={"network_profiles_enabled": "false"}).status_code == 404
     assert b'name="network_id"' not in client.get("/networks").data
     assert client.post("/settings/default-network", data={"network_id": "1"}).status_code == 404

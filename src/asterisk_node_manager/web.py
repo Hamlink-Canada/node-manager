@@ -69,6 +69,7 @@ from .system_diagnostics import (LOG_UNITS, LOG_WINDOWS, connectivity_checks,
 
 logger = logging.getLogger(__name__)
 PENDING_APPLY_KEY = "asterisk_apply_pending"
+APPLY_GENERATION_KEY = "asterisk_apply_generation"
 APPLY_LEVEL_ORDER = {"reload": 1, "restart": 2}
 
 
@@ -235,7 +236,16 @@ def _mark_pending_apply(database, level: str) -> dict:
             current = json.loads(row.value) if row else {}
         except (TypeError, json.JSONDecodeError):
             current = {}
-        generation = int(current.get("generation", 0)) + 1
+        generation_row = db.get(Setting, APPLY_GENERATION_KEY)
+        try:
+            generation = max(int(generation_row.value) if generation_row else 0,
+                            int(current.get("generation", 0))) + 1
+        except (TypeError, ValueError):
+            generation = int(current.get("generation", 0)) + 1
+        if generation_row is None:
+            db.add(Setting(key=APPLY_GENERATION_KEY, value=str(generation)))
+        else:
+            generation_row.value = str(generation)
         strongest = level
         if current.get("level") in APPLY_LEVEL_ORDER and APPLY_LEVEL_ORDER[current["level"]] > APPLY_LEVEL_ORDER[level]:
             strongest = current["level"]
@@ -299,19 +309,14 @@ def _asterisk_uptime_seconds(settings: Settings) -> int | None:
         return None
     units = {"day": 86400, "hour": 3600, "minute": 60, "second": 1}
     total = 0
-    for amount, unit in re.findall(r"(\d+)\s+(days?|hours?|minutes?|seconds?)", match.group(1), re.IGNORECASE):
-        total += int(amount) * units[unit.lower().rstrip("s")]
+    for part in match.group(1).split(","):
+        fields = part.strip().split()
+        if len(fields) != 2 or not fields[0].isdecimal():
+            continue
+        unit = fields[1].lower().rstrip("s")
+        if unit in units:
+            total += int(fields[0]) * units[unit]
     return total
-
-
-def _asterisk_version(settings: Settings) -> str:
-    if settings.demo_mode:
-        return "Asterisk 20.7.0-demo"
-    try:
-        output = AsteriskSocket(settings.asterisk_socket).run("core show version")
-    except (OSError, OperationError):
-        return "Unavailable"
-    return output.strip().splitlines()[0] if output.strip() else "Unavailable"
 
 
 def _handle_shutdown(signum, _frame):
@@ -377,6 +382,11 @@ def create_app(settings: Settings | None = None) -> Flask:
         settings.asterisk_socket, demo_mode=settings.demo_mode,
         binding_validator=validate_live_task_binding,
     )
+    def complete_live_task(task, status: str) -> None:
+        if task.driver == "asterisk" and task.operation == "reload_config" and status == "succeeded":
+            _acknowledge_pending_apply(settings.database, "reload_config", task.apply_generation)
+
+    live_tasks.completion_callback = complete_live_task
     inventory_snapshots: dict[str, dict] = {}
     inventory_task_tokens: dict[str, str | None] = {}
     inventory_lock = threading.Lock()
@@ -812,7 +822,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                {"record": "module_directive", "module": module,
                                 "action": directive_action, "operation": "create"})
             dispose_database_engine(settings.database)
-            _regenerate_or_503(settings)
+            _regenerate_or_503(settings, apply_level="restart")
             return redirect(url_for("settings_page"))
         try:
             directive_id = int(request.form.get("module_id", ""))
@@ -829,6 +839,11 @@ def create_app(settings: Settings | None = None) -> Flask:
                     directive.is_deleted = True
                     operation = "delete"
                 else:
+                    duplicate = next((row for row in db.scalars(select(ModuleDirective)).all()
+                                      if row.id != directive.id and not row.is_deleted
+                                      and row.effective_module == directive.module), None)
+                    if duplicate is not None:
+                        abort(409, "Restoring this directive would duplicate an active module directive.")
                     directive.revert_to_default()
                     operation = "restore"
             elif action == "save_module":
@@ -841,6 +856,11 @@ def create_app(settings: Settings | None = None) -> Flask:
                 lock_reason = _module_lock_reason(db, module)
                 if directive_action == "noload" and lock_reason:
                     abort(409, lock_reason)
+                duplicate = next((row for row in db.scalars(select(ModuleDirective)).all()
+                                  if row.id != directive.id and not row.is_deleted
+                                  and row.effective_module == module), None)
+                if duplicate is not None:
+                    abort(409, "That module already has a directive.")
                 directive.is_custom = True
                 directive.updated_action = directive_action
                 directive.updated_module = module if module != directive.module else None
@@ -852,7 +872,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                            {"record": "module_directive", "module": directive.effective_module,
                             "operation": operation})
         dispose_database_engine(settings.database)
-        _regenerate_or_503(settings)
+        _regenerate_or_503(settings, apply_level="restart")
         return redirect(url_for("settings_page"))
 
     @app.get("/asterisk-control")
@@ -1298,13 +1318,23 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "memory": "512 MiB used of 2 GiB", "disk": "4 GiB used of 32 GiB",
             }
         else:
-            overview = system_overview(_asterisk_version(settings))
+            try:
+                version_task = live_tasks.submit_query(current_user() or "", "version")
+                version_task_id = version_task["task_id"]
+                version_label = "Loading…"
+            except queue.Full:
+                version_task_id = None
+                version_label = "Unavailable"
+            overview = system_overview(version_label)
+        if settings.demo_mode:
+            version_task_id = None
         return render_template("diagnostics.html", query_choices=QUERY_COMMANDS,
                                radio_nodes=radio_nodes, system=overview,
                                connectivity=checks, log_sources=LOG_UNITS,
                                log_windows=LOG_WINDOWS, log_source=source,
                                log_window=window, log_output=log_output,
-                               log_error=log_error, app_version=__version__)
+                               log_error=log_error, app_version=__version__,
+                               version_task_id=version_task_id)
 
     @app.get("/diagnostics/logs.txt")
     @login_required
@@ -1312,7 +1342,11 @@ def create_app(settings: Settings | None = None) -> Flask:
         source = request.args.get("log_source", "")
         window = request.args.get("log_window", "")
         try:
-            output = read_service_log(source, window)
+            if source not in LOG_UNITS or window not in LOG_WINDOWS:
+                raise ValueError("Choose a supported log source and time window.")
+            output = (f"Sample {source} service log for the selected {window} window.\n"
+                      "No host logs are read in demo mode.\n" if settings.demo_mode
+                      else read_service_log(source, window))
         except (OSError, ValueError) as exc:
             abort(503, str(exc))
         return send_file(io.BytesIO(output.encode("utf-8")), as_attachment=True,
@@ -1334,6 +1368,16 @@ def create_app(settings: Settings | None = None) -> Flask:
             abort(403)
         content = request.form.get("content", "")
         values, preserved = parse_config(filename, content)
+        if filename == "iax.conf":
+            submitted_port = next((value for section, entries in values.items()
+                                   if section.split("(", 1)[0].lower() == "general"
+                                   for key, value in entries.items()
+                                   if key.lower() == "bindport"), None)
+            with sessions() as db:
+                bind_port = db.get(Setting, "iax_bind_port")
+            managed_port = bind_port.value if bind_port else "4569"
+            if submitted_port is None or str(submitted_port) != managed_port:
+                abort(400, "IAX bind port is managed in Settings. Update it there instead.")
         summary = {
             "settings": sum(len(entries) for entries in values.values()),
             "preserved": sum(len(lines) for lines in preserved.values()),
@@ -1393,6 +1437,11 @@ def create_app(settings: Settings | None = None) -> Flask:
             temp_path = Path(temp.name)
             uploaded.save(temp)
         previous = _sqlite_snapshot(settings.database) if database_exists(settings.database) else None
+        with sessions() as db:
+            current_bind = db.get(Setting, "iax_bind_port")
+            current_generation_row = db.get(Setting, APPLY_GENERATION_KEY)
+            current_bind_port = current_bind.value if current_bind else "4569"
+            current_generation = int(current_generation_row.value) if current_generation_row else 0
         try:
             try:
                 with sqlite3.connect(f"file:{temp_path}?mode=ro", uri=True) as conn:
@@ -1414,7 +1463,16 @@ def create_app(settings: Settings | None = None) -> Flask:
             dispose_database_engine(settings.database)
             try:
                 upgrade_database(settings.database)
-                _request_generation(settings, mark_pending=True)
+                with sessions.begin() as db:
+                    restored_bind_port = db.get(Setting, "iax_bind_port")
+                    restored_bind_port = restored_bind_port.value if restored_bind_port else "4569"
+                    restored_generation = db.get(Setting, APPLY_GENERATION_KEY)
+                    if restored_generation is None:
+                        db.add(Setting(key=APPLY_GENERATION_KEY, value=str(current_generation)))
+                    elif int(restored_generation.value or 0) < current_generation:
+                        restored_generation.value = str(current_generation)
+                apply_level = ("restart" if restored_bind_port != current_bind_port else "reload")
+                _request_generation(settings, mark_pending=True, apply_level=apply_level)
             except Exception:
                 if previous is not None and previous.exists():
                     restore_sqlite_snapshot(settings.database, previous)
@@ -1459,19 +1517,24 @@ def create_app(settings: Settings | None = None) -> Flask:
         if not isinstance(payload, dict):
             return jsonify(error="A JSON object is required."), 400
         allowed = {"driver", "operation", "node_number", "setting", "value", "confirm_transmit",
+                   "confirm_force_restart",
                    "expected_devstr", "expected_serial"}
         if set(payload) - allowed:
             return jsonify(error="Unknown request fields are not allowed."), 400
         driver = payload.get("driver")
         operation = payload.get("operation")
         if driver == "asterisk":
+            if not isinstance(operation, str):
+                return jsonify(error="operation must be a supported Asterisk operation."), 400
             if operation == "query":
                 query = payload.get("setting")
-                node_number = payload.get("node_number")
                 try:
                     if query == "usbradio_signal":
-                        if isinstance(node_number, bool) or not isinstance(node_number, int):
+                        node_number = payload.get("node_number")
+                        if (not isinstance(node_number, str) or not node_number.isdecimal()
+                                or not 1000 <= int(node_number) <= 2**63 - 1):
                             raise OperationError("Choose a configured USBRadio Node.")
+                        node_number = int(node_number)
                         with sessions() as db:
                             node = db.scalar(select(Node).where(Node.node_number == node_number))
                             if node is None or not (node.rxchannel or "").startswith("Radio/"):
@@ -1489,7 +1552,12 @@ def create_app(settings: Settings | None = None) -> Flask:
                 return jsonify(error="Choose a supported Asterisk control operation."), 400
             if current_user() not in writers():
                 abort(403)
-            if set(payload) - {"driver", "operation"}:
+            if operation == "force_restart":
+                if payload.get("confirm_force_restart") is not True:
+                    return jsonify(error="confirm_force_restart must be true for an immediate restart."), 400
+                if set(payload) - {"driver", "operation", "confirm_force_restart"}:
+                    return jsonify(error="Asterisk control requests do not accept parameters."), 400
+            elif set(payload) - {"driver", "operation"}:
                 return jsonify(error="Asterisk control requests do not accept parameters."), 400
             baseline = _asterisk_uptime_seconds(settings) if not settings.demo_mode else 0
             if baseline is None:
@@ -1500,7 +1568,8 @@ def create_app(settings: Settings | None = None) -> Flask:
                 task = live_tasks.submit_control(current_user() or "", operation, generation, baseline)
             except queue.Full as exc:
                 return jsonify(error=str(exc)), 503, {"Retry-After": "2"}
-            watch_restart_task(task, current_user())
+            if operation in {"restart", "force_restart"}:
+                watch_restart_task(task, current_user())
             return jsonify(task), 202
         if current_user() not in writers():
             abort(403)
@@ -1571,10 +1640,6 @@ def create_app(settings: Settings | None = None) -> Flask:
         if task.get("driver") == "asterisk" and task.get("operation") in {"restart", "force_restart"}:
             if task.get("status") in {"succeeded", "outcome_unknown"}:
                 watch_restart_task(task, current_user())
-        elif (task.get("driver") == "asterisk" and task.get("operation") == "reload_config"
-              and task.get("status") == "succeeded"):
-            _acknowledge_pending_apply(settings.database, "reload_config",
-                                       task.get("apply_generation"))
         if task.get("status") == "succeeded" and task.get("operation") == "discover_inventory":
             task["inventory_token"] = issue_usb_inventory_token(
                 task, current_user() or "", live_tasks.completion_time(task_id, current_user() or ""))

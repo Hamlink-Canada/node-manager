@@ -79,9 +79,9 @@
 
   {% if pending_apply_state %}
   <div class="container pt-3">
-    <section class="alert alert-warning d-flex flex-wrap align-items-center justify-content-between gap-3 mb-0" role="status" aria-live="polite">
+    <section class="alert alert-warning d-flex flex-wrap align-items-center justify-content-between gap-3 mb-0" role="status" aria-live="polite" data-pending-apply-banner>
       <div><strong>Asterisk configuration is not active yet.</strong>
-        {% if pending_apply_state.level == 'restart' %}Restart Asterisk to apply the saved IAX bind port and other pending changes.{% else %}Reload Asterisk configuration to apply your saved changes.{% endif %}
+        {% if pending_apply_state.level == 'restart' %}Restart Asterisk to apply saved module changes, the IAX bind port, and other pending changes.{% else %}Reload Asterisk configuration to apply your saved changes.{% endif %}
         {% if pending_apply_state.restart_waiting %}<div class="small mt-1">Asterisk restart is waiting for active calls to finish or for the service to reconnect.</div>{% endif %}
       </div>
       {% if is_writer() %}
@@ -126,10 +126,11 @@
         if (["succeeded", "failed", "outcome_unknown"].includes(task.status)) {
           resultElement.textContent = task.error || task.warning || task.result?.output || "Operation finished.";
           if (task.status === "succeeded" && reloadOnSuccess) window.setTimeout(() => window.location.reload(), 700);
-          return;
+          return task.status;
         }
       }
       resultElement.textContent = "The operation is still running. Its status will remain visible after refresh.";
+      return "timeout";
     };
 
     document.querySelectorAll("[data-system-operation]").forEach((button) => {
@@ -148,12 +149,14 @@
         try {
           const response = await fetch("{{ url_for('submit_live_operation') }}", {
             method: "POST", headers: {"Content-Type": "application/json", "Accept": "application/json"},
-            body: JSON.stringify({driver: "asterisk", operation: force ? "force_restart" : operation})
+            body: JSON.stringify({driver: "asterisk", operation: force ? "force_restart" : operation,
+                                  ...(force ? {confirm_force_restart: true} : {})})
           });
           const task = await response.json();
           if (!response.ok) throw new Error(task.error || "Could not submit the operation.");
           resultElement.textContent = "Operation queued…";
-          await pollLiveTask(task.task_id, resultElement, true);
+          const status = await pollLiveTask(task.task_id, resultElement, true);
+          if (status !== "succeeded") button.disabled = false;
         } catch (error) {
           resultElement.textContent = error.message;
           button.disabled = false;
@@ -181,7 +184,7 @@
         const query = String(formData.get("query") || "");
         const resultElement = document.querySelector("[data-query-result]");
         const payload = {driver: "asterisk", operation: "query", setting: query};
-        if (query === "usbradio_signal") payload.node_number = Number(formData.get("node_number"));
+        if (query === "usbradio_signal") payload.node_number = String(formData.get("node_number"));
         resultElement.textContent = "Running diagnostic…";
         try {
           const response = await fetch("{{ url_for('submit_live_operation') }}", {
@@ -201,7 +204,7 @@
       form.addEventListener("change", () => form.requestSubmit());
     });
 
-    if (document.querySelector("[data-system-operation]")) {
+    if (document.querySelector("[data-pending-apply-banner]")) {
       window.setInterval(async () => {
         try {
           const response = await fetch("{{ url_for('configuration_apply_state') }}", {
@@ -214,6 +217,15 @@
           // Keep the pending banner visible if status cannot be checked.
         }
       }, 5000);
+    }
+
+    const versionElement = document.querySelector("[data-asterisk-version]");
+    if (versionElement?.dataset.versionTask) {
+      pollLiveTask(versionElement.dataset.versionTask, versionElement, false)
+        .then((status) => {
+          if (status !== "succeeded") versionElement.textContent = "Unavailable";
+        })
+        .catch(() => { versionElement.textContent = "Unavailable"; });
     }
   </script>
   {% block scripts %}{% endblock %}

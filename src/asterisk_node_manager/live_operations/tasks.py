@@ -51,6 +51,7 @@ class LiveTaskQueue:
         self.demo_mode = demo_mode
         self.clock = clock
         self.binding_validator = binding_validator
+        self.completion_callback: Callable[[TaskRequest, str], None] | None = None
         self._queue: queue.Queue[TaskRequest] = queue.Queue(maxsize=QUEUE_CAPACITY)
         self._tasks: OrderedDict[str, dict] = OrderedDict()
         self._lock = threading.RLock()
@@ -112,6 +113,8 @@ class LiveTaskQueue:
 
     def submit_query(self, actor: str, query: str, *, node_number: int | None = None) -> dict:
         """Queue a named Asterisk query or registered USBRadio signal read."""
+        if not isinstance(query, str):
+            raise OperationError("Choose a supported read-only Asterisk query.")
         if query == "usbradio_signal":
             if node_number is None:
                 raise OperationError("Choose a configured USBRadio Node.")
@@ -214,6 +217,11 @@ class LiveTaskQueue:
                         record["warning"] = "An immediate restart ends active calls."
                     self._trim()
                 self._audit("succeeded", record)
+                if self.completion_callback is not None:
+                    try:
+                        self.completion_callback(task, "succeeded")
+                    except Exception:
+                        logger.exception("Live operation completion callback failed")
             except Exception as exc:
                 outcome_unknown = isinstance(exc, OperationError) and exc.outcome_unknown
                 with self._lock:
@@ -230,6 +238,11 @@ class LiveTaskQueue:
                     self._tasks.move_to_end(task.task_id)
                     self._trim()
                 self._audit("outcome_unknown" if outcome_unknown else "failed", record, error=str(exc))
+                if self.completion_callback is not None:
+                    try:
+                        self.completion_callback(task, "outcome_unknown" if outcome_unknown else "failed")
+                    except Exception:
+                        logger.exception("Live operation completion callback failed")
             finally:
                 self._queue.task_done()
 
