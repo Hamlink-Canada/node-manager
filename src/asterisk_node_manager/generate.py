@@ -25,6 +25,22 @@ GENERATED_FILES = ("rpt.conf", "iax.conf", "extensions.conf", "modules.conf",
                    "rpt_http_registrations.conf")
 
 
+def effective_iax_bind_port(session) -> str:
+    """Return the bind port using the same precedence as generated iax.conf."""
+    setting = session.get(Setting, "iax_bind_port")
+    if setting is not None:
+        return setting.value
+    custom = session.scalar(select(CustomValue.value).where(
+        CustomValue.file_name == "iax.conf", CustomValue.section == "general",
+        CustomValue.key == "bindport"))
+    if custom is not None:
+        return custom
+    configured = session.scalar(select(ConfigValue).where(
+        ConfigValue.file_name == "iax.conf", ConfigValue.section == "general",
+        ConfigValue.key == "bindport"))
+    return configured.value if configured is not None else "4569"
+
+
 def section_header(section: str) -> str:
     """Render a concrete section; Asterisk inheritance is expanded by this app."""
     plain_section = re.sub(r"\([^()]*\)$", "", section)
@@ -107,6 +123,25 @@ def _network_registration(line: str, profiles: dict[int, dict]) -> tuple[str, st
         server = f"{server}:{port}"
         return "iax.conf", "general", f"register => {node_number}:{password}@{server}{suffix}"
     return None
+
+
+def http_registration_enabled(profiles: dict[int, dict], *, fallback_profiles: list[dict] | None = None,
+                              registration_lines: list[str] | None = None) -> bool:
+    """Return whether effective profiles or routed preserved lines need HTTP modules."""
+    effective_profiles = [*profiles.values(), *(fallback_profiles or [])]
+    configured_server = any(
+        profile.get("registration_method", "http") == "http"
+        and profile.get("http_registration_server")
+        for profile in effective_profiles
+    )
+    if configured_server:
+        return True
+    return any(
+        (destination := _network_registration(line, profiles)) is not None
+        and destination[0] == "rpt_http_registrations.conf"
+        and bool(destination[2])
+        for line in (registration_lines or [])
+    )
 
 
 def _node_section(section: str) -> bool:
@@ -229,6 +264,9 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 for value in custom_values:
                     if value.file_name == filename:
                         merged_values.setdefault(value.section, {})[value.key] = value
+                if filename == "iax.conf":
+                    merged_values.setdefault("general", {})["bindport"] = SimpleNamespace(
+                        value=effective_iax_bind_port(session), secret=False)
                 values = [SimpleNamespace(file_name=filename, section=section, key=key,
                                           value=value.value if hasattr(value, "value") else value,
                                           secret=getattr(value, "secret", False))
@@ -237,7 +275,23 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 custom = [line for line in custom_lines if line.file_name == filename]
                 values, custom = _expand_asterisk_templates(values, custom)
             if filename == "modules.conf":
+                http_registration_enabled_for_output = http_registration_enabled(
+                    node_profiles,
+                    fallback_profiles=([network_fields(default_profile)]
+                                       if not nodes and default_profile else []),
+                    registration_lines=[
+                        line.content for line in custom_lines
+                        if line.file_name in {"iax.conf", "rpt_http_registrations.conf"}
+                        and re.match(r"^\s*register\s*(?:=>|=)", line.content, re.IGNORECASE)
+                    ],
+                )
                 active_module_actions = {
+                    "app_rpt.so": "require" if nodes else None,
+                    "bridge_softmix.so": "require" if nodes else None,
+                    "chan_bridge_media.so": "require" if nodes else None,
+                    "chan_iax2.so": "require" if nodes or peer_mappings else None,
+                    "res_curl.so": "require" if http_registration_enabled_for_output else "noload",
+                    "res_rpt_http_registrations.so": "require" if http_registration_enabled_for_output else "noload",
                     "chan_simpleusb.so": "load" if any(
                         node_config_values(node, node_defaults)["rxchannel"].startswith("SimpleUSB/")
                         for node in nodes) else "noload",
@@ -258,7 +312,13 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                     if directive.is_deleted:
                         continue
                     module = directive.effective_module
-                    action = active_module_actions.get(module, directive.effective_action)
+                    required_action = active_module_actions.get(module)
+                    if required_action and required_action != "noload":
+                        action = required_action
+                    elif directive.is_default and not directive.is_custom:
+                        action = required_action or directive.effective_action
+                    else:
+                        action = directive.effective_action
                     custom.append(SimpleNamespace(
                         section=directive.section, line_number=directive.line_number,
                         content=f"{action} => {module}"))

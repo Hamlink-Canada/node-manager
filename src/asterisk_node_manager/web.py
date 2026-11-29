@@ -16,6 +16,7 @@ import hashlib
 import sqlite3
 import signal
 import queue
+import io
 from collections import Counter
 from urllib.parse import urlsplit
 from functools import wraps
@@ -24,7 +25,7 @@ from pathlib import Path
 from flask import Flask, abort, redirect, render_template, request, send_file, session, url_for
 from flask import jsonify
 from flask_bootstrap import Bootstrap5
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from waitress import serve
 
 from .config import Settings, load_settings
@@ -35,9 +36,10 @@ from .database import (acquire_database_write_lock, database_exists, database_wr
                        is_memory_database, release_database_write_lock, restore_sqlite_snapshot,
                        session_factory, sqlite_snapshot)
 from .asterisk_config import SECRET_VALUE, is_asterisk_include, is_secret_key, parse_config
-from .generate import GENERATED_FILES, render_database
+from .generate import (GENERATED_FILES, effective_iax_bind_port, http_registration_enabled,
+                       render_database)
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node, Setting,
-                     PeerMapping, SimpleUSBSettings, USBRadioSettings)
+                     ModuleDirective, PeerMapping, SimpleUSBSettings, USBRadioSettings)
 from .structured_config import (parse_extension_rule, parse_module_directive,
                                 save_structured_lines)
 from .migrate import upgrade_database
@@ -63,8 +65,13 @@ from .configuration import (
     translate,
     validate_node_settings,
 )
+from .system_diagnostics import (LOG_UNITS, LOG_WINDOWS, connectivity_checks,
+                                 read_service_log, system_overview)
 
 logger = logging.getLogger(__name__)
+PENDING_APPLY_KEY = "asterisk_apply_pending"
+APPLY_GENERATION_KEY = "asterisk_apply_generation"
+APPLY_LEVEL_ORDER = {"reload": 1, "restart": 2}
 
 
 def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
@@ -184,6 +191,170 @@ def _active_usb_assignments(db, driver: str) -> list[dict[str, str | int]]:
     return assignments
 
 
+def _module_lock_reason(db, module: str, settings: Settings) -> str | None:
+    nodes = db.scalars(select(Node)).all()
+    stored_settings = {row.key: row.value for row in db.scalars(select(Setting))}
+    advanced_networks = (settings.network_profiles_enabled
+                         and stored_settings.get("advanced_node_networks", "false").lower() == "true")
+    default_key = (stored_settings.get("default_network_key") or settings.default_network
+                   if advanced_networks else settings.default_network)
+    default_network = db.scalar(select(Network).where(Network.stable_key == default_key))
+    effective_profiles = {}
+    for node in nodes:
+        network = node.network if advanced_networks and node.network else default_network
+        if network is not None:
+            effective_profiles[node.node_number] = network_fields(network)
+    fallback_profiles = ([network_fields(default_network)]
+                         if not nodes and default_network else [])
+    preserved_registration_lines = [
+        line.content for line in db.scalars(select(CustomLine).where(
+            CustomLine.file_name.in_(("iax.conf", "rpt_http_registrations.conf")),
+            CustomLine.is_deleted.is_(False),
+        )) if re.match(r"^\s*register\s*(?:=>|=)", line.content, re.IGNORECASE)
+    ]
+    http_registration_required = http_registration_enabled(
+        effective_profiles, fallback_profiles=fallback_profiles,
+        registration_lines=preserved_registration_lines,
+    )
+    node_defaults = _stored_defaults(db, "rpt.conf")
+    channels = [node_config_values(node, node_defaults)["rxchannel"] for node in nodes]
+    peers_exist = db.scalar(select(PeerMapping.node_id).limit(1)) is not None
+    requirements = {
+        "app_rpt.so": (bool(nodes), "Configured Nodes use the app_rpt repeater service. Remove all Nodes to disable it."),
+        "bridge_softmix.so": (bool(nodes), "The app_rpt repeater service uses the softmix bridge. Remove all Nodes to disable it."),
+        "chan_bridge_media.so": (bool(nodes), "The app_rpt repeater service uses the bridge media channel. Remove all Nodes to disable it."),
+        "chan_iax2.so": (bool(nodes or peers_exist), "Configured Nodes or Peer Mappings use IAX. Remove those configurations to disable it."),
+        "res_curl.so": (http_registration_required, "An enabled HTTP registration uses this module. Disable HTTP registration or remove the preserved HTTP registration line to disable it."),
+        "res_rpt_http_registrations.so": (http_registration_required, "An enabled HTTP registration uses this module. Disable HTTP registration or remove the preserved HTTP registration line to disable it."),
+        "chan_simpleusb.so": (any(channel.startswith("SimpleUSB/") for channel in channels), "A configured Node uses the SimpleUSB interface. Change that Node's interface to disable it."),
+        "chan_usbradio.so": (any(channel.startswith("Radio/") for channel in channels), "A configured Node uses the USBRadio interface. Change that Node's interface to disable it."),
+        "chan_voter.so": (any(channel.startswith("Voter/") for channel in channels), "A configured Node uses the Voter interface. Change that Node's interface to disable it."),
+        "chan_usrp.so": (any(channel.startswith("USRP/") for channel in channels), "A configured Node uses the USRP interface. Change that Node's interface to disable it."),
+        "res_usbradio.so": (any(channel.startswith(("SimpleUSB/", "Radio/")) for channel in channels), "A configured Node uses a USB radio interface. Change those Nodes' interfaces to disable it."),
+    }
+    active, reason = requirements.get(module, (False, ""))
+    return reason if active else None
+
+
+def _pending_apply_state(database) -> dict | None:
+    with session_factory(database)() as db:
+        row = db.get(Setting, PENDING_APPLY_KEY)
+        if row is None:
+            return None
+        try:
+            state = json.loads(row.value)
+        except (TypeError, json.JSONDecodeError):
+            return None
+    if state.get("level") not in APPLY_LEVEL_ORDER:
+        return None
+    return state
+
+
+def _mark_pending_apply(database, level: str) -> dict:
+    if level not in APPLY_LEVEL_ORDER:
+        raise ValueError("Unknown configuration apply level")
+    with session_factory(database).begin() as db:
+        row = db.get(Setting, PENDING_APPLY_KEY)
+        try:
+            current = json.loads(row.value) if row else {}
+        except (TypeError, json.JSONDecodeError):
+            current = {}
+        generation_row = db.get(Setting, APPLY_GENERATION_KEY)
+        try:
+            generation = max(int(generation_row.value) if generation_row else 0,
+                            int(current.get("generation", 0))) + 1
+        except (TypeError, ValueError):
+            generation = int(current.get("generation", 0)) + 1
+        if generation_row is None:
+            db.add(Setting(key=APPLY_GENERATION_KEY, value=str(generation)))
+        else:
+            generation_row.value = str(generation)
+        strongest = level
+        if current.get("level") in APPLY_LEVEL_ORDER and APPLY_LEVEL_ORDER[current["level"]] > APPLY_LEVEL_ORDER[level]:
+            strongest = current["level"]
+        state = {"generation": generation, "level": strongest, "restart_waiting": False}
+        if row is None:
+            db.add(Setting(key=PENDING_APPLY_KEY, value=json.dumps(state)))
+        else:
+            row.value = json.dumps(state)
+    return state
+
+
+def _acknowledge_pending_apply(database, operation: str, generation: int | None) -> None:
+    if generation is None:
+        return
+    with session_factory(database).begin() as db:
+        row = db.get(Setting, PENDING_APPLY_KEY)
+        if row is None:
+            return
+        try:
+            state = json.loads(row.value)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if state.get("generation", 0) != generation:
+            return
+        if operation == "reload_config" and state.get("level") == "restart":
+            return
+        db.execute(delete(Setting).where(Setting.key == PENDING_APPLY_KEY,
+                                         Setting.value == row.value))
+
+
+def _set_restart_waiting(database, generation: int, waiting: bool) -> None:
+    with session_factory(database).begin() as db:
+        row = db.get(Setting, PENDING_APPLY_KEY)
+        if row is None:
+            return
+        try:
+            state = json.loads(row.value)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if state.get("generation") == generation:
+            state["restart_waiting"] = waiting
+            result = db.execute(update(Setting).where(
+                Setting.key == PENDING_APPLY_KEY, Setting.value == row.value
+            ).values(value=json.dumps(state)))
+            if result.rowcount != 1:
+                return
+
+
+def _asterisk_available(asterisk_socket: Path) -> bool:
+    try:
+        AsteriskSocket(asterisk_socket).run("core show uptime")
+        return True
+    except (OSError, OperationError):
+        return False
+
+
+def _asterisk_uptime_seconds(settings: Settings) -> int | None:
+    if settings.demo_mode:
+        return 1
+    try:
+        output = AsteriskSocket(settings.asterisk_socket).run("core show uptime")
+    except (OSError, OperationError):
+        return None
+    match = re.search(r"System uptime:\s*([^\r\n]+)", output, re.IGNORECASE)
+    if not match:
+        return None
+    units = {"year": 365 * 86400, "week": 7 * 86400, "day": 86400,
+             "hour": 3600, "minute": 60, "second": 1}
+    total = 0
+    for part in match.group(1).split(","):
+        fields = part.strip().split()
+        if len(fields) != 2 or not fields[0].isdecimal():
+            return None
+        unit = fields[1].lower().rstrip("s")
+        if unit not in units:
+            return None
+        total += int(fields[0]) * units[unit]
+    return total
+
+
+def _restart_observed(baseline: int | None, uptime: int | None) -> bool:
+    """Require a measured uptime reset; disconnect or a missing baseline is inconclusive."""
+    return (isinstance(baseline, int) and not isinstance(baseline, bool)
+            and uptime is not None and uptime < baseline)
+
+
 def _handle_shutdown(signum, _frame):
     logger.info("Received signal %s; stopping web service", signum)
     # Waitress catches SystemExit in its server loop and shuts down its worker
@@ -247,9 +418,54 @@ def create_app(settings: Settings | None = None) -> Flask:
         settings.asterisk_socket, demo_mode=settings.demo_mode,
         binding_validator=validate_live_task_binding,
     )
+    def complete_live_task(task, status: str) -> None:
+        if task.driver == "asterisk" and task.operation == "reload_config" and status == "succeeded":
+            _acknowledge_pending_apply(settings.database, "reload_config", task.apply_generation)
+
+    live_tasks.completion_callback = complete_live_task
     inventory_snapshots: dict[str, dict] = {}
     inventory_task_tokens: dict[str, str | None] = {}
     inventory_lock = threading.Lock()
+    restart_watchers: set[str] = set()
+    restart_watchers_lock = threading.Lock()
+
+    def watch_restart_task(task: dict, actor: str | None = None) -> None:
+        task_id = task.get("task_id")
+        generation = task.get("apply_generation")
+        if not task_id or generation is None or settings.demo_mode:
+            if settings.demo_mode:
+                _acknowledge_pending_apply(settings.database, task.get("operation", "restart"), generation)
+            return
+        with restart_watchers_lock:
+            if task_id in restart_watchers:
+                return
+            restart_watchers.add(task_id)
+        _set_restart_waiting(settings.database, generation, True)
+
+        def monitor():
+            baseline = task.get("baseline_uptime")
+            try:
+                for _attempt in range(3600):
+                    current = live_tasks.get(task_id, actor or "")
+                    if current is None:
+                        return
+                    if current.get("status") in {"queued", "running"}:
+                        time.sleep(1)
+                        continue
+                    if current.get("status") not in {"succeeded", "outcome_unknown"}:
+                        _set_restart_waiting(settings.database, generation, False)
+                        return
+                    uptime = _asterisk_uptime_seconds(settings)
+                    if _restart_observed(baseline, uptime):
+                        _acknowledge_pending_apply(settings.database, "restart", generation)
+                        return
+                    time.sleep(1)
+                logger.warning("Asterisk restart did not reconnect within one hour; pending state remains.")
+            finally:
+                with restart_watchers_lock:
+                    restart_watchers.discard(task_id)
+
+        threading.Thread(target=monitor, name="asterisk-restart-monitor", daemon=True).start()
 
     def usb_inventory_snapshot(form, driver: str, actor: str):
         token = form.get("usb_inventory_token", "")
@@ -404,6 +620,12 @@ def create_app(settings: Settings | None = None) -> Flask:
     @app.context_processor
     def add_demo_context():
         return {"demo_mode": settings.demo_mode, "demo_username": DEMO_USERNAME}
+
+    @app.context_processor
+    def add_pending_apply_context():
+        return {"pending_apply_state": _pending_apply_state(settings.database),
+                "asterisk_responsive": settings.demo_mode or
+                _asterisk_available(settings.asterisk_socket)}
 
     @app.get("/login")
     def login():
@@ -575,6 +797,123 @@ def create_app(settings: Settings | None = None) -> Flask:
     @write_required
     def backup_restore_page():
         return render_template("backup-restore.html")
+
+    @app.get("/settings")
+    @login_required
+    def settings_page():
+        with sessions() as db:
+            directives = db.scalars(select(ModuleDirective).order_by(
+                ModuleDirective.section, ModuleDirective.line_number, ModuleDirective.id)).all()
+            modules = [directive for directive in directives if not directive.is_deleted]
+            module_rows = [{
+                "directive": directive,
+                "locked_reason": _module_lock_reason(db, directive.effective_module, settings),
+            } for directive in modules]
+            bind_port = effective_iax_bind_port(db)
+        return render_template("settings.html", module_rows=module_rows,
+                               iax_bind_port=bind_port)
+
+    @app.post("/settings")
+    @write_required
+    def save_settings():
+        action = request.form.get("action", "")
+        if action == "save_port":
+            raw_port = request.form.get("iax_bind_port", "").strip()
+            if not raw_port.isdecimal() or not 1 <= int(raw_port) <= 65535:
+                abort(400, "IAX bind port must be an integer from 1 to 65535.")
+            port = str(int(raw_port))
+            with sessions.begin() as db:
+                row = db.get(Setting, "iax_bind_port")
+                if row is None:
+                    db.add(Setting(key="iax_bind_port", value=port))
+                else:
+                    row.value = port
+                _record_change(db, current_user() or "", "Changed global IAX bind port",
+                               {"record": "setting", "key": "iax_bind_port", "value": port})
+            dispose_database_engine(settings.database)
+            _regenerate_or_503(settings, apply_level="restart")
+            return redirect(url_for("settings_page"))
+        if action == "add_module":
+            module = request.form.get("module", "").strip()
+            directive_action = request.form.get("directive_action", "")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}\.so", module):
+                abort(400, "Enter a valid Asterisk module filename ending in .so.")
+            if directive_action not in {"load", "noload", "require"}:
+                abort(400, "Choose load, noload, or require.")
+            with sessions.begin() as db:
+                lock_reason = _module_lock_reason(db, module, settings)
+                if directive_action == "noload" and lock_reason:
+                    abort(409, lock_reason)
+                existing = next((row for row in db.scalars(select(ModuleDirective)).all()
+                                 if not row.is_deleted and row.effective_module == module), None)
+                if existing is not None:
+                    abort(409, "That module already has a directive.")
+                db.add(ModuleDirective(section="modules", line_number=10**8,
+                                       module=module, action=directive_action,
+                                       is_default=False, is_custom=True, is_deleted=False))
+                _record_change(db, current_user() or "", f"Added module directive for {module}",
+                               {"record": "module_directive", "module": module,
+                                "action": directive_action, "operation": "create"})
+            dispose_database_engine(settings.database)
+            _regenerate_or_503(settings, apply_level="restart")
+            return redirect(url_for("settings_page"))
+        try:
+            directive_id = int(request.form.get("module_id", ""))
+        except ValueError:
+            abort(400, "Choose a valid module directive.")
+        with sessions.begin() as db:
+            directive = db.get(ModuleDirective, directive_id)
+            if directive is None or directive.is_deleted:
+                abort(404)
+            lock_reason = _module_lock_reason(db, directive.effective_module, settings)
+            if lock_reason:
+                abort(409, lock_reason)
+            if action == "restore_module":
+                if not directive.is_default:
+                    directive.is_deleted = True
+                    operation = "delete"
+                else:
+                    duplicate = next((row for row in db.scalars(select(ModuleDirective)).all()
+                                      if row.id != directive.id and not row.is_deleted
+                                      and row.effective_module == directive.module), None)
+                    if duplicate is not None:
+                        abort(409, "Restoring this directive would duplicate an active module directive.")
+                    directive.revert_to_default()
+                    operation = "restore"
+            elif action == "save_module":
+                directive_action = request.form.get("directive_action", "")
+                module = request.form.get("module", "").strip()
+                if directive_action not in {"load", "noload", "require"}:
+                    abort(400, "Choose load, noload, or require.")
+                if not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}\.so", module):
+                    abort(400, "Enter a valid Asterisk module filename ending in .so.")
+                lock_reason = _module_lock_reason(db, module, settings)
+                if directive_action == "noload" and lock_reason:
+                    abort(409, lock_reason)
+                duplicate = next((row for row in db.scalars(select(ModuleDirective)).all()
+                                  if row.id != directive.id and not row.is_deleted
+                                  and row.effective_module == module), None)
+                if duplicate is not None:
+                    abort(409, "That module already has a directive.")
+                directive.is_custom = True
+                directive.updated_action = directive_action
+                directive.updated_module = module if module != directive.module else None
+                directive.is_deleted = False
+                operation = "update"
+            else:
+                abort(400, "Choose an allowed module directive action.")
+            _record_change(db, current_user() or "", f"{operation.title()} module directive",
+                           {"record": "module_directive", "module": directive.effective_module,
+                            "operation": operation})
+        dispose_database_engine(settings.database)
+        _regenerate_or_503(settings, apply_level="restart")
+        return redirect(url_for("settings_page"))
+
+    @app.get("/asterisk-control")
+    @login_required
+    def asterisk_control_page():
+        responsive = settings.demo_mode or _asterisk_available(settings.asterisk_socket)
+        return render_template("asterisk-control.html", asterisk_responsive=responsive)
 
     @app.route("/nodes/setup", methods=["GET", "POST"])
     @write_required
@@ -982,23 +1321,70 @@ def create_app(settings: Settings | None = None) -> Flask:
     def files():
         return render_template("files.html", filenames=GENERATED_FILES)
 
-    @app.route("/diagnostics", methods=["GET", "POST"])
+    @app.get("/diagnostics")
     @login_required
     def diagnostics():
-        choices = tuple(QUERY_COMMANDS.values())
-        output = None
-        selected = None
-        error = None
-        if request.method == "POST":
-            selected = request.form.get("command")
-            if selected not in choices:
-                abort(400, "Choose a supported diagnostic")
+        source = request.args.get("log_source", "asterisk")
+        window = request.args.get("log_window", "100-lines")
+        try:
+            if source not in LOG_UNITS or window not in LOG_WINDOWS:
+                raise ValueError("Choose a supported log source and time window.")
+            if settings.demo_mode:
+                log_output = f"Sample {source} service log for the selected {window} window.\nNo host logs are read in demo mode.\n"
+            else:
+                log_output = read_service_log(source, window)
+            log_error = None
+        except (OSError, ValueError) as exc:
+            log_output, log_error = "", str(exc)
+        with sessions() as db:
+            networks = db.scalars(select(Network).order_by(Network.name)).all()
+            radio_nodes = [node for node in db.scalars(select(Node).order_by(Node.node_number)).all()
+                           if (node.rxchannel or "").startswith("Radio/")]
+        checks = connectivity_checks(networks)
+        if settings.demo_mode:
+            overview = {
+                "node_manager_version": __version__, "asterisk_version": "Asterisk 20.7.0-demo",
+                "python_version": "Sample environment", "operating_system": "Isolated demonstration environment",
+                "packages": {"asterisk": "20.7.0-demo", "asterisk-node-manager": __version__},
+                "interfaces": [{"name": "demo0", "addresses": "192.0.2.10"}],
+                "routes": ["default via 192.0.2.1 demo0"], "dns": "192.0.2.53",
+                "uptime": "2 hours, 14 minutes", "load": "0.12 0.08 0.04",
+                "memory": "512 MiB used of 2 GiB", "disk": "4 GiB used of 32 GiB",
+            }
+        else:
             try:
-                output = _request_diagnostic(settings, selected)
-            except (OSError, OperationError) as exc:
-                error = str(exc)
-        return render_template("diagnostics.html", choices=choices, output=output,
-                               selected=selected, error=error, app_version=__version__)
+                version_task = live_tasks.submit_query(current_user() or "", "version")
+                version_task_id = version_task["task_id"]
+                version_label = "Loading…"
+            except queue.Full:
+                version_task_id = None
+                version_label = "Unavailable"
+            overview = system_overview(version_label)
+        if settings.demo_mode:
+            version_task_id = None
+        return render_template("diagnostics.html", query_choices=QUERY_COMMANDS,
+                               radio_nodes=radio_nodes, system=overview,
+                               connectivity=checks, log_sources=LOG_UNITS,
+                               log_windows=LOG_WINDOWS, log_source=source,
+                               log_window=window, log_output=log_output,
+                               log_error=log_error, app_version=__version__,
+                               version_task_id=version_task_id)
+
+    @app.get("/diagnostics/logs.txt")
+    @login_required
+    def download_diagnostic_logs():
+        source = request.args.get("log_source", "")
+        window = request.args.get("log_window", "")
+        try:
+            if source not in LOG_UNITS or window not in LOG_WINDOWS:
+                raise ValueError("Choose a supported log source and time window.")
+            output = (f"Sample {source} service log for the selected {window} window.\n"
+                      "No host logs are read in demo mode.\n" if settings.demo_mode
+                      else read_service_log(source, window))
+        except (OSError, ValueError) as exc:
+            abort(503, str(exc))
+        return send_file(io.BytesIO(output.encode("utf-8")), as_attachment=True,
+                         download_name=f"{source}-recent-logs.txt", mimetype="text/plain")
 
     @app.route("/files/<filename>", methods=["GET", "POST"])
     @login_required
@@ -1016,6 +1402,15 @@ def create_app(settings: Settings | None = None) -> Flask:
             abort(403)
         content = request.form.get("content", "")
         values, preserved = parse_config(filename, content)
+        if filename == "iax.conf":
+            submitted_port = next((value for section, entries in values.items()
+                                   if section.split("(", 1)[0].lower() == "general"
+                                   for key, value in entries.items()
+                                   if key.lower() == "bindport"), None)
+            with sessions() as db:
+                managed_port = effective_iax_bind_port(db)
+            if submitted_port is None or str(submitted_port) != managed_port:
+                abort(400, "IAX bind port is managed in Settings. Update it there instead.")
         summary = {
             "settings": sum(len(entries) for entries in values.values()),
             "preserved": sum(len(lines) for lines in preserved.values()),
@@ -1075,6 +1470,11 @@ def create_app(settings: Settings | None = None) -> Flask:
             temp_path = Path(temp.name)
             uploaded.save(temp)
         previous = _sqlite_snapshot(settings.database) if database_exists(settings.database) else None
+        previous_pending_state = _pending_apply_state(settings.database)
+        with sessions() as db:
+            current_generation_row = db.get(Setting, APPLY_GENERATION_KEY)
+            current_bind_port = effective_iax_bind_port(db)
+            current_generation = int(current_generation_row.value) if current_generation_row else 0
         try:
             try:
                 with sqlite3.connect(f"file:{temp_path}?mode=ro", uri=True) as conn:
@@ -1096,7 +1496,17 @@ def create_app(settings: Settings | None = None) -> Flask:
             dispose_database_engine(settings.database)
             try:
                 upgrade_database(settings.database)
-                _request_generation(settings)
+                with sessions.begin() as db:
+                    restored_bind_port = effective_iax_bind_port(db)
+                    restored_generation = db.get(Setting, APPLY_GENERATION_KEY)
+                    if restored_generation is None:
+                        db.add(Setting(key=APPLY_GENERATION_KEY, value=str(current_generation)))
+                    elif int(restored_generation.value or 0) < current_generation:
+                        restored_generation.value = str(current_generation)
+                restart_required = (restored_bind_port != current_bind_port or
+                                    (previous_pending_state or {}).get("level") == "restart")
+                apply_level = "restart" if restart_required else "reload"
+                _request_generation(settings, mark_pending=True, apply_level=apply_level)
             except Exception:
                 if previous is not None and previous.exists():
                     restore_sqlite_snapshot(settings.database, previous)
@@ -1114,6 +1524,11 @@ def create_app(settings: Settings | None = None) -> Flask:
     def health():
         return {"status": "ok"}
 
+    @app.get("/api/configuration-apply")
+    @login_required
+    def configuration_apply_state():
+        return jsonify(pending_apply_state=_pending_apply_state(settings.database))
+
     @app.get("/api/live-operations")
     @write_required
     def live_operation_catalog():
@@ -1122,7 +1537,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "transmit_confirmation_required": {"usbradio": ["txvoice", "txtone"]}}
 
     @app.post("/api/live-operations")
-    @write_required
+    @login_required
     def submit_live_operation():
         if request.content_length is not None and request.content_length > 16_384:
             return jsonify(error="Request body exceeds the 16 KiB limit."), 413
@@ -1136,11 +1551,65 @@ def create_app(settings: Settings | None = None) -> Flask:
         if not isinstance(payload, dict):
             return jsonify(error="A JSON object is required."), 400
         allowed = {"driver", "operation", "node_number", "setting", "value", "confirm_transmit",
+                   "confirm_force_restart",
                    "expected_devstr", "expected_serial"}
         if set(payload) - allowed:
             return jsonify(error="Unknown request fields are not allowed."), 400
         driver = payload.get("driver")
         operation = payload.get("operation")
+        if driver == "asterisk":
+            if not isinstance(operation, str):
+                return jsonify(error="operation must be a supported Asterisk operation."), 400
+            if operation == "query":
+                query = payload.get("setting")
+                try:
+                    if query == "usbradio_signal":
+                        node_number = payload.get("node_number")
+                        if (not isinstance(node_number, str) or not node_number.isdecimal()
+                                or not 1000 <= int(node_number) <= 2**63 - 1):
+                            raise OperationError("Choose a configured USBRadio Node.")
+                        node_number = int(node_number)
+                        with sessions() as db:
+                            node = db.scalar(select(Node).where(Node.node_number == node_number))
+                            channel = node_config_values(node, _stored_defaults(db, "rpt.conf"))["rxchannel"] \
+                                if node is not None else ""
+                            if not channel.startswith("Radio/"):
+                                raise OperationError("Choose a configured USBRadio Node.")
+                            device = channel.removeprefix("Radio/") or str(node_number)
+                        task = live_tasks.submit_query(current_user() or "", query,
+                                                       node_number=node_number, device=device)
+                    else:
+                        task = live_tasks.submit_query(current_user() or "", query)
+                except OperationError as exc:
+                    return jsonify(error=str(exc)), 400
+                except queue.Full as exc:
+                    return jsonify(error=str(exc)), 503, {"Retry-After": "2"}
+                return jsonify(task), 202
+            if operation not in {"reload_config", "restart", "force_restart"}:
+                return jsonify(error="Choose a supported Asterisk control operation."), 400
+            if current_user() not in writers():
+                abort(403)
+            if operation == "force_restart":
+                if payload.get("confirm_force_restart") is not True:
+                    return jsonify(error="confirm_force_restart must be true for an immediate restart."), 400
+                if set(payload) - {"driver", "operation", "confirm_force_restart"}:
+                    return jsonify(error="Asterisk control requests do not accept parameters."), 400
+            elif set(payload) - {"driver", "operation"}:
+                return jsonify(error="Asterisk control requests do not accept parameters."), 400
+            baseline = _asterisk_uptime_seconds(settings) if not settings.demo_mode else 0
+            if baseline is None:
+                return jsonify(error="Asterisk is not responding on its control socket."), 503
+            pending_state = _pending_apply_state(settings.database)
+            generation = pending_state.get("generation") if pending_state else None
+            try:
+                task = live_tasks.submit_control(current_user() or "", operation, generation, baseline)
+            except queue.Full as exc:
+                return jsonify(error=str(exc)), 503, {"Retry-After": "2"}
+            if operation in {"restart", "force_restart"}:
+                watch_restart_task(task, current_user())
+            return jsonify(task), 202
+        if current_user() not in writers():
+            abort(403)
         if not isinstance(driver, str) or driver not in {"simpleusb", "usbradio"}:
             return jsonify(error="driver must be 'simpleusb' or 'usbradio'."), 400
         if not isinstance(operation, str) or operation not in {
@@ -1198,13 +1667,16 @@ def create_app(settings: Settings | None = None) -> Flask:
         return jsonify(task), 202
 
     @app.get("/api/live-operations/<task_id>")
-    @write_required
+    @login_required
     def poll_live_operation(task_id: str):
         if not re.fullmatch(r"[0-9a-f]{32}", task_id):
             return jsonify(error="Task was not found."), 404
         task = live_tasks.get(task_id, current_user() or "")
         if task is None:
             return jsonify(error="Task was not found."), 404
+        if task.get("driver") == "asterisk" and task.get("operation") in {"restart", "force_restart"}:
+            if task.get("status") in {"succeeded", "outcome_unknown"}:
+                watch_restart_task(task, current_user())
         if task.get("status") == "succeeded" and task.get("operation") == "discover_inventory":
             task["inventory_token"] = issue_usb_inventory_token(
                 task, current_user() or "", live_tasks.completion_time(task_id, current_user() or ""))
@@ -1213,11 +1685,14 @@ def create_app(settings: Settings | None = None) -> Flask:
     return app
 
 
-def _request_generation(settings: Settings) -> None:
+def _request_generation(settings: Settings, *, mark_pending: bool = False,
+                        apply_level: str = "reload") -> None:
     if settings.demo_mode:
         _write_demo_files(settings.demo_output_directory, render_database(
             settings.database, network_profiles_enabled=settings.network_profiles_enabled,
             default_network=settings.default_network))
+        if mark_pending:
+            _mark_pending_apply(settings.database, apply_level)
         return
     request_data = json.dumps({"operation": "generate"}).encode("utf-8")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -1227,6 +1702,8 @@ def _request_generation(settings: Settings) -> None:
         response = _read_writer_response(client)
     if not response.get("ok"):
         raise OSError(response.get("error", "configuration generation failed"))
+    if mark_pending:
+        _mark_pending_apply(settings.database, apply_level)
 
 
 def _peer_dns_refresh_worker(settings: Settings, stopping: threading.Event) -> None:
@@ -1237,7 +1714,7 @@ def _peer_dns_refresh_worker(settings: Settings, stopping: threading.Event) -> N
             pending.update(refresh_dns_mappings(settings.database))
             if pending:
                 with database_write_lock(settings.database):
-                    _request_generation(settings)
+                    _request_generation(settings, mark_pending=True)
                 # Do not reload Asterisk here. Revisit automatic reload and its
                 # permission boundary when ADR 0016 is implemented.
                 logger.info("Published peer DNS changes for Node IDs: %s",
@@ -1551,9 +2028,9 @@ def _set_custom_value(db, filename: str, section: str, key: str, value: str) -> 
                        secret=is_secret_key(key)))
 
 
-def _regenerate_or_503(settings: Settings) -> None:
+def _regenerate_or_503(settings: Settings, *, apply_level: str = "reload") -> None:
     try:
-        _request_generation(settings)
+        _request_generation(settings, mark_pending=True, apply_level=apply_level)
     except OSError as exc:
         abort(503, f"Configuration change was rolled back because file generation failed: {exc}. Retry the change or run `astnode generate` as root after resolving the writer error.")
 

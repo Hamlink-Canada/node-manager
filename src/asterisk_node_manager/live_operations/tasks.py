@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Callable
 
 from .base import OperationError
-from .registry import DRIVERS, execute_asterisk_query, execute_operation
+from .registry import (DRIVERS, execute_asterisk_control, execute_asterisk_query,
+                       execute_operation)
 from .queries import QUERY_COMMANDS, query_demo_asterisk
 
 
@@ -39,6 +40,7 @@ class TaskRequest:
     confirm_transmit: bool = False
     expected_devstr: str | None = None
     expected_serial: str | None = None
+    apply_generation: int | None = None
 
 
 class LiveTaskQueue:
@@ -49,6 +51,7 @@ class LiveTaskQueue:
         self.demo_mode = demo_mode
         self.clock = clock
         self.binding_validator = binding_validator
+        self.completion_callback: Callable[[TaskRequest, str], None] | None = None
         self._queue: queue.Queue[TaskRequest] = queue.Queue(maxsize=QUEUE_CAPACITY)
         self._tasks: OrderedDict[str, dict] = OrderedDict()
         self._lock = threading.RLock()
@@ -74,7 +77,8 @@ class LiveTaskQueue:
     def submit(self, actor: str, driver: str, operation: str, node_number: int | None,
                device: str | None, setting: str | None, value: object,
                confirm_transmit: bool = False, expected_devstr: str | None = None,
-               expected_serial: str | None = None) -> dict:
+               expected_serial: str | None = None,
+               apply_generation: int | None = None) -> dict:
         if driver == "usbradio" and operation == "set_value" \
                 and setting in {"txvoice", "txtone"} and not confirm_transmit:
             raise OperationError("confirm_transmit is required because this setting keys the transmitter.")
@@ -87,13 +91,15 @@ class LiveTaskQueue:
             "driver": driver,
             "operation": operation,
             "node_number": node_number,
+            "apply_generation": apply_generation,
+            "baseline_uptime": value if driver == "asterisk" and operation in {"restart", "force_restart"} else None,
             "status": "queued",
             "created_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
             "_updated_monotonic": now,
         }
         task = TaskRequest(task_id, actor, driver, operation, node_number, device, setting, value,
-                           confirm_transmit, expected_devstr, expected_serial)
+                           confirm_transmit, expected_devstr, expected_serial, apply_generation)
         with self._lock:
             try:
                 self._queue.put_nowait(task)
@@ -104,6 +110,29 @@ class LiveTaskQueue:
             public_record = self._public(record)
         self._audit("queued", record)
         return public_record
+
+    def submit_query(self, actor: str, query: str, *, node_number: int | None = None,
+                     device: str | None = None) -> dict:
+        """Queue a named Asterisk query or registered USBRadio signal read."""
+        if not isinstance(query, str):
+            raise OperationError("Choose a supported read-only Asterisk query.")
+        if query == "usbradio_signal":
+            if node_number is None:
+                raise OperationError("Choose a configured USBRadio Node.")
+            selected_device = device or str(node_number)
+            return self.submit(actor, "usbradio", "read_signal", node_number,
+                               selected_device, None, None)
+        if query not in QUERY_COMMANDS:
+            raise OperationError("Choose a supported read-only Asterisk query.")
+        return self.submit(actor, "asterisk", "query", None, None, query, None)
+
+    def submit_control(self, actor: str, operation: str, apply_generation: int | None,
+                       baseline_uptime: int | None = None) -> dict:
+        """Queue one registered Asterisk reload or restart action."""
+        if operation not in {"reload_config", "restart", "force_restart"}:
+            raise OperationError("Choose a supported Asterisk control operation.")
+        return self.submit(actor, "asterisk", operation, None, None, None, baseline_uptime,
+                           apply_generation=apply_generation)
 
     def get(self, task_id: str, actor: str) -> dict | None:
         self._expire()
@@ -136,13 +165,20 @@ class LiveTaskQueue:
             self._audit("started", record)
             try:
                 if self.demo_mode:
-                    if task.operation == "set_value" and task.expected_devstr is not None:
+                    if task.driver == "asterisk" and task.operation in {
+                            "reload_config", "restart", "force_restart"}:
+                        result = {"output": "Simulated Asterisk control operation completed.",
+                                  "simulated": True}
+                    elif task.operation == "set_value" and task.expected_devstr is not None:
                         identity = self._mock(replace(task, operation="read_settings"))
                         self._verify_identity(task, identity.get("output", ""))
-                    result = self._mock(task)
-                    result["simulated"] = True
+                        result = self._mock(task)
+                        result["simulated"] = True
+                    else:
+                        result = self._mock(task)
+                        result["simulated"] = True
                 else:
-                    if task.operation in {"read_settings", "set_value"} \
+                    if task.operation in {"read_settings", "read_signal", "set_value"} \
                             and self.binding_validator is not None:
                         self.binding_validator(task)
                     if task.operation == "set_value" and task.expected_devstr is not None:
@@ -151,6 +187,9 @@ class LiveTaskQueue:
                         self._verify_identity(task, identity.get("output", ""))
                     if task.driver == "asterisk" and task.operation == "query":
                         result = execute_asterisk_query(self.asterisk_socket, task.setting or "")
+                    elif task.driver == "asterisk" and task.operation in {
+                            "reload_config", "restart", "force_restart"}:
+                        result = execute_asterisk_control(self.asterisk_socket, task.operation)
                     else:
                         result = execute_operation(self.asterisk_socket, task.driver, task.operation,
                                                    task.node_number, task.device, task.setting, task.value)
@@ -174,8 +213,17 @@ class LiveTaskQueue:
                             "Reloading the driver reapplies saved configuration (or the demo "
                             "baseline) and can discard unsaved live tuning changes."
                         )
+                    elif task.driver == "asterisk" and task.operation == "restart":
+                        record["warning"] = "A graceful restart waits for active calls to finish."
+                    elif task.driver == "asterisk" and task.operation == "force_restart":
+                        record["warning"] = "An immediate restart ends active calls."
                     self._trim()
                 self._audit("succeeded", record)
+                if self.completion_callback is not None:
+                    try:
+                        self.completion_callback(task, "succeeded")
+                    except Exception:
+                        logger.exception("Live operation completion callback failed")
             except Exception as exc:
                 outcome_unknown = isinstance(exc, OperationError) and exc.outcome_unknown
                 with self._lock:
@@ -192,6 +240,11 @@ class LiveTaskQueue:
                     self._tasks.move_to_end(task.task_id)
                     self._trim()
                 self._audit("outcome_unknown" if outcome_unknown else "failed", record, error=str(exc))
+                if self.completion_callback is not None:
+                    try:
+                        self.completion_callback(task, "outcome_unknown" if outcome_unknown else "failed")
+                    except Exception:
+                        logger.exception("Live operation completion callback failed")
             finally:
                 self._queue.task_done()
 
@@ -318,12 +371,6 @@ class LiveTaskQueue:
         if values is None:
             raise OperationError(f"No demo operations are available for driver {driver}.")
         return values.copy()
-
-    def submit_query(self, actor: str, query: str) -> dict:
-        """Queue a named read-only Asterisk query for the existing task pipeline."""
-        if query not in QUERY_COMMANDS:
-            raise OperationError("Choose a supported read-only Asterisk query.")
-        return self.submit(actor, "asterisk", "query", None, None, query, None)
 
     @staticmethod
     def _temporary_warning(driver: str, setting: str | None) -> str:

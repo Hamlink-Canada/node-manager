@@ -4,7 +4,7 @@ from io import BytesIO
 from datetime import datetime
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import (
@@ -14,9 +14,18 @@ from asterisk_node_manager.database import (
 )
 from asterisk_node_manager.migrate import upgrade_database
 from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, CustomValue, Network,
-                                          Node, PeerMapping, Setting, SimpleUSBSettings,
+                                          ModuleDirective, Node, PeerMapping, Setting, SimpleUSBSettings,
                                           USBRadioSettings)
-from asterisk_node_manager.web import _apply_usb_assignment_change, _demo_diagnostic, create_app
+from asterisk_node_manager.web import (
+    _acknowledge_pending_apply,
+    _apply_usb_assignment_change,
+    _asterisk_uptime_seconds,
+    _demo_diagnostic,
+    _mark_pending_apply,
+    _restart_observed,
+    _set_restart_waiting,
+    create_app,
+)
 
 
 def _dispose(sessions, database):
@@ -250,7 +259,7 @@ def test_writer_can_save_dns_peer_while_holding_database_write_lock(monkeypatch,
     upgrade_database(settings.database)
     monkeypatch.setattr("asterisk_node_manager.peers.resolve_hostname",
                         lambda _hostname: "192.0.2.15")
-    monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings: None)
+    monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings, **_kwargs: None)
     app = create_app(settings)
     app.config.update(TESTING=True)
     client = app.test_client()
@@ -301,7 +310,7 @@ def test_dns_worker_retries_generation_until_pending_change_is_published(monkeyp
 
     monkeypatch.setattr(web, "database_write_lock", write_lock)
 
-    def request_generation(_settings):
+    def request_generation(_settings, **_kwargs):
         assert lock_held
         generation_attempts.append(True)
         if len(generation_attempts) == 1:
@@ -346,9 +355,10 @@ def test_profile_availability_is_read_only_dynaconf_configuration(tmp_path):
     client.post("/login")
 
     assert client.get("/networks").status_code == 404
-    assert client.get("/settings").status_code == 404
+    assert client.get("/settings").status_code == 200
     assert b'id="networksMenu"' not in client.get("/").data
-    assert client.post("/settings", data={"network_profiles_enabled": "true"}).status_code == 404
+    assert client.post("/settings", data={"network_profiles_enabled": "true"}).status_code == 400
+    assert client.get("/networks").status_code == 404
     assert client.post("/settings/network-selection", data={"enabled": "true"}).status_code == 404
 
 
@@ -672,6 +682,255 @@ def test_web_database_backup_and_restore_reverts_later_changes(tmp_path):
         _dispose(sessions, settings.database)
 
 
+def test_restore_keeps_existing_restart_requirement_when_ports_match(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Setting(key="iax_bind_port", value="4570"))
+
+    backup = client.get("/backup")
+    assert backup.status_code == 200
+    _mark_pending_apply(settings.database, "restart")
+    restored = client.post("/restore", data={
+        "database": (BytesIO(backup.data), "backup.sqlite3")
+    }, content_type="multipart/form-data")
+
+    assert restored.status_code == 302
+    state = client.get("/api/configuration-apply").get_json()["pending_apply_state"]
+    assert state["level"] == "restart"
+
+
+def test_pending_apply_ack_does_not_delete_a_concurrent_publication(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    state = _mark_pending_apply(settings.database, "reload")
+    engine = session_factory(settings.database).kw["bind"]
+    publication = {"generation": state["generation"] + 1,
+                   "level": "reload", "restart_waiting": False}
+    injected = False
+
+    def publish_before_ack(connection, cursor, statement, _parameters, _context, _executemany):
+        nonlocal injected
+        if not injected and statement.lstrip().upper().startswith("DELETE FROM SETTINGS"):
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (json.dumps(publication), "asterisk_apply_pending"))
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (str(publication["generation"]), "asterisk_apply_generation"))
+            injected = True
+
+    event.listen(engine, "before_cursor_execute", publish_before_ack)
+    try:
+        _acknowledge_pending_apply(settings.database, "reload_config", state["generation"])
+    finally:
+        event.remove(engine, "before_cursor_execute", publish_before_ack)
+
+    with session_factory(settings.database)() as db:
+        pending = json.loads(db.get(Setting, "asterisk_apply_pending").value)
+    assert injected
+    assert pending["generation"] == publication["generation"]
+
+
+def test_restart_waiting_update_does_not_overwrite_a_newer_publication(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    state = _mark_pending_apply(settings.database, "restart")
+    engine = session_factory(settings.database).kw["bind"]
+    publication = {"generation": state["generation"] + 1,
+                   "level": "reload", "restart_waiting": False}
+    injected = False
+
+    def publish_before_update(connection, cursor, statement, _parameters, _context, _executemany):
+        nonlocal injected
+        if not injected and statement.lstrip().upper().startswith("UPDATE SETTINGS SET VALUE"):
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (json.dumps(publication), "asterisk_apply_pending"))
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (str(publication["generation"]), "asterisk_apply_generation"))
+            injected = True
+
+    event.listen(engine, "before_cursor_execute", publish_before_update)
+    try:
+        _set_restart_waiting(settings.database, state["generation"], True)
+    finally:
+        event.remove(engine, "before_cursor_execute", publish_before_update)
+
+    with session_factory(settings.database)() as db:
+        pending = json.loads(db.get(Setting, "asterisk_apply_pending").value)
+    assert injected
+    assert pending == publication
+
+
+def test_settings_displays_effective_iax_bindport_without_managed_setting(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    with session_factory(settings.database).begin() as db:
+        db.add(CustomValue(file_name="iax.conf", section="general", key="bindport",
+                           value="4570", secret=False))
+
+    response = client.get("/settings")
+
+    assert response.status_code == 200
+    assert b'value="4570"' in response.data
+
+
+def test_usbradio_signal_query_uses_configured_channel_device(tmp_path, monkeypatch):
+    from asterisk_node_manager import web as web_module
+
+    calls = []
+
+    class CapturingQueue:
+        def __init__(self, *_args, **_kwargs):
+            self.completion_callback = None
+
+        def submit_query(self, actor, query, *, node_number=None, device=None):
+            calls.append((actor, query, node_number, device))
+            return {"task_id": "test-task", "status": "queued"}
+
+    monkeypatch.setattr(web_module, "LiveTaskQueue", CapturingQueue)
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    with session_factory(settings.database).begin() as db:
+        db.add(Node(node_number=1998, name="Radio node", rxchannel="Radio/radio0"))
+
+    response = client.post("/api/live-operations", json={
+        "driver": "asterisk", "operation": "query", "setting": "usbradio_signal",
+        "node_number": "1998",
+    })
+
+    assert response.status_code == 202
+    assert calls == [("demo", "usbradio_signal", 1998, "radio0")]
+
+
+@pytest.mark.parametrize("baseline,uptime,observed", [
+    (500, None, False),
+    (500, 500, False),
+    (500, 499, True),
+    (None, 1, False),
+    (True, 0, False),
+])
+def test_restart_requires_measured_uptime_reset(baseline, uptime, observed):
+    assert _restart_observed(baseline, uptime) is observed
+
+
+@pytest.mark.parametrize(("output", "expected"), [
+    ("System uptime: 1 week, 1 second", 604801),
+    ("System uptime: 1 year, 1 week, 1 second", 365 * 86400 + 604801),
+    ("System uptime: 2 weeks", 14 * 86400),
+    ("System uptime: 1 week, unknown", None),
+])
+def test_asterisk_uptime_parser_handles_long_durations_and_rejects_partial_output(
+        output, expected, tmp_path, monkeypatch):
+    from asterisk_node_manager import web as web_module
+
+    class Socket:
+        def __init__(self, _path):
+            pass
+
+        def run(self, _command):
+            return output
+
+    monkeypatch.setattr(web_module, "AsteriskSocket", Socket)
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=False,
+                        asterisk_socket=tmp_path / "asterisk.sock")
+
+    assert _asterisk_uptime_seconds(settings) == expected
+
+
+def test_module_add_save_and_restore_actions_work(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    added = client.post("/settings", data={
+        "action": "add_module", "module": "custom_test.so", "directive_action": "load",
+    })
+    with session_factory(settings.database)() as db:
+        directive = db.scalar(select(ModuleDirective).where(
+            ModuleDirective.module == "custom_test.so"))
+        directive_id = directive.id
+    saved = client.post("/settings", data={
+        "action": "save_module", "module_id": str(directive_id),
+        "module": "custom_test.so", "directive_action": "load",
+    })
+    restored = client.post("/settings", data={
+        "action": "restore_module", "module_id": str(directive_id),
+    })
+
+    assert added.status_code == 302
+    assert saved.status_code == 302
+    assert restored.status_code == 302
+
+
+def test_module_noload_is_rejected_for_preserved_http_registration(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated",
+                        network_profiles_enabled=True)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    with session_factory(settings.database).begin() as db:
+        network = Network(stable_key="http-fallback", name="HTTP fallback", schema_version=2,
+                          registration_method="http", http_registration_server="")
+        db.add(network)
+        db.add(Node(node_number=1997, name="HTTP node", rxchannel="Local/pseudo", network=network))
+        db.add(Setting(key="advanced_node_networks", value="true"))
+        db.add(CustomLine(file_name="iax.conf", section="general", line_number=10,
+                          content="register => 1997:secret@legacy.example.net"))
+        directive = db.scalar(select(ModuleDirective).where(
+            ModuleDirective.module == "res_rpt_http_registrations.so"))
+        directive_id = directive.id
+
+    response = client.post("/settings", data={
+        "action": "save_module", "module_id": str(directive_id),
+        "module": "res_rpt_http_registrations.so", "directive_action": "noload",
+    })
+
+    assert response.status_code == 409
+    assert b"preserved HTTP registration line" in response.data
+
+
+def test_iax_editor_uses_existing_effective_bindport_without_managed_setting(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        bindport = db.scalar(select(ConfigValue).where(
+            ConfigValue.file_name == "iax.conf", ConfigValue.section == "general",
+            ConfigValue.key == "bindport"))
+        bindport.value = "4570"
+
+    unchanged = "[general]\nbindport = 4570\n"
+    preview = client.post("/files/iax.conf", data={"action": "preview", "content": unchanged})
+    assert preview.status_code == 200
+    changed = client.post("/files/iax.conf", data={
+        "action": "preview", "content": "[general]\nbindport = 4571\n"
+    })
+    assert changed.status_code == 400
+
+
 def test_file_database_restore_replaces_database_and_allows_a_later_write(monkeypatch, tmp_path):
     settings = Settings(database=tmp_path / "manager.sqlite3",
                         writer_allowlist=tmp_path / "writers",
@@ -686,7 +945,7 @@ def test_file_database_restore_replaces_database_and_allows_a_later_write(monkey
     try:
         with sessions.begin() as db:
             db.add(Node(node_number=9081, name="Later node"))
-        monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings: None)
+        monkeypatch.setattr("asterisk_node_manager.web._request_generation", lambda _settings, **_kwargs: None)
         app = create_app(settings)
         app.config.update(TESTING=True)
         client = app.test_client()
@@ -923,7 +1182,7 @@ def test_iax_register_credentials_are_masked_and_preserved_on_save(tmp_path):
         page = client.get("/files/iax.conf")
         assert b"register =&gt; [hidden]" in page.data
         assert b"secret@host.invalid" not in page.data
-        content = ("[general]\n; added comment\nregister => [hidden]\n\n"
+        content = ("[general]\nbindport = 4569\n; added comment\nregister => [hidden]\n\n"
                    "; comment between registrations\nregister => [hidden]\n")
         preview = client.post("/files/iax.conf", data={"action": "preview", "content": content})
         assert preview.status_code == 200
@@ -935,7 +1194,8 @@ def test_iax_register_credentials_are_masked_and_preserved_on_save(tmp_path):
         generated = (settings.demo_output_directory / "iax.conf").read_text()
         assert "register => demo:secret@host.invalid" in generated
         assert "register => demo:other@host.invalid" in generated
-        unresolved = "[general]\nregister => [hidden]\nregister => [hidden]\nregister => [hidden]\n"
+        unresolved = ("[general]\nbindport = 4569\nregister => [hidden]\n"
+                      "register => [hidden]\nregister => [hidden]\n")
         preview = client.post("/files/iax.conf", data={"action": "preview", "content": unresolved})
         assert preview.status_code == 200
         response = client.post("/files/iax.conf", data={
@@ -962,7 +1222,7 @@ def test_primary_secret_values_are_restored_when_hidden_editor_value_is_unchange
         _dispose(sessions, settings.database)
         page = client.get("/files/iax.conf")
         assert b"secret = [hidden]" in page.data
-        content = "[general]\nsecret = [hidden]\n"
+        content = "[general]\nbindport = 4569\nsecret = [hidden]\n"
         saved = client.post("/files/iax.conf", data={
             "action": "commit", "confirmed": "yes", "content": content,
             "preview_hash": hashlib.sha256(content.encode()).hexdigest(),
@@ -998,9 +1258,9 @@ def test_network_selection_setting_saves_true_value_and_readonly_page_is_safe(tm
     assert b"Download backup" not in client.get("/").data
     assert b"Network profiles" in client.get("/").data
     assert client.get("/networks").status_code == 200
-    assert client.get("/settings").status_code == 404
-    assert b'href="/settings"' not in client.get("/").data
-    assert client.post("/settings", data={"network_profiles_enabled": "false"}).status_code == 404
+    assert client.get("/settings").status_code == 200
+    assert b'href="/settings"' in client.get("/").data
+    assert client.post("/settings", data={"network_profiles_enabled": "false"}).status_code == 400
     assert b'name="network_id"' not in client.get("/networks").data
     assert client.post("/settings/default-network", data={"network_id": "1"}).status_code == 404
     enabled = client.post("/settings/network-selection", data={"enabled": "true"})

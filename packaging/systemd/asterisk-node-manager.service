@@ -6,7 +6,7 @@ After=network.target asterisk-node-manager-writer.socket asterisk.service
 Type=simple
 User=asterisk-node-manager
 Group=asterisk-node-manager
-SupplementaryGroups=asterisk
+SupplementaryGroups=asterisk systemd-journal
 Environment=ASTNODE_CONFIG=/etc/asterisk-node-manager/config.toml
 ExecStart=/usr/bin/astnode-web
 Restart=on-failure
