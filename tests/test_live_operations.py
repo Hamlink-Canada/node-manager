@@ -425,6 +425,42 @@ def test_queued_tuning_rejects_a_changed_node_device_binding(monkeypatch):
     assert sent == []
 
 
+def test_queued_signal_read_rejects_a_changed_node_device_binding(monkeypatch):
+    import asterisk_node_manager.live_operations.tasks as task_module
+
+    sent = []
+    monkeypatch.setattr(task_module, "execute_operation", lambda *args: sent.append(args))
+
+    def stale_binding(_task):
+        raise OperationError("Node 1998's configured device changed while queued; no CLI command was sent.")
+
+    tasks = LiveTaskQueue(Path("unused"), binding_validator=stale_binding)
+    queued = tasks.submit_query("operator", "usbradio_signal", node_number=1998,
+                                device="radio0")
+
+    for _ in range(200):
+        result = tasks.get(queued["task_id"], "operator")
+        if result["status"] in {"succeeded", "failed"}:
+            break
+        time.sleep(0.005)
+
+    assert result["status"] == "failed"
+    assert "changed while queued" in result["error"]
+    assert sent == []
+
+
+def test_signal_query_uses_the_selected_usbradio_device():
+    tasks = LiveTaskQueue(Path("unused"), demo_mode=True)
+    queued_args = []
+    tasks.submit = lambda *args, **_kwargs: queued_args.append(args) or {"status": "queued"}
+
+    queued = tasks.submit_query("operator", "usbradio_signal", node_number=1998,
+                                device="radio0")
+
+    assert queued["status"] == "queued"
+    assert queued_args[0][:5] == ("operator", "usbradio", "read_signal", 1998, "radio0")
+
+
 def test_socket_timeout_after_dispatch_marks_task_outcome_unknown(monkeypatch):
     import asterisk_node_manager.live_operations.base as base_module
 

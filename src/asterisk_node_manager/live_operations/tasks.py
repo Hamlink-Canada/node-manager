@@ -111,15 +111,17 @@ class LiveTaskQueue:
         self._audit("queued", record)
         return public_record
 
-    def submit_query(self, actor: str, query: str, *, node_number: int | None = None) -> dict:
+    def submit_query(self, actor: str, query: str, *, node_number: int | None = None,
+                     device: str | None = None) -> dict:
         """Queue a named Asterisk query or registered USBRadio signal read."""
         if not isinstance(query, str):
             raise OperationError("Choose a supported read-only Asterisk query.")
         if query == "usbradio_signal":
             if node_number is None:
                 raise OperationError("Choose a configured USBRadio Node.")
+            selected_device = device or str(node_number)
             return self.submit(actor, "usbradio", "read_signal", node_number,
-                               str(node_number), None, None)
+                               selected_device, None, None)
         if query not in QUERY_COMMANDS:
             raise OperationError("Choose a supported read-only Asterisk query.")
         return self.submit(actor, "asterisk", "query", None, None, query, None)
@@ -176,7 +178,7 @@ class LiveTaskQueue:
                         result = self._mock(task)
                         result["simulated"] = True
                 else:
-                    if task.operation in {"read_settings", "set_value"} \
+                    if task.operation in {"read_settings", "read_signal", "set_value"} \
                             and self.binding_validator is not None:
                         self.binding_validator(task)
                     if task.operation == "set_value" and task.expected_devstr is not None:

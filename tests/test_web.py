@@ -21,6 +21,8 @@ from asterisk_node_manager.web import (
     _apply_usb_assignment_change,
     _demo_diagnostic,
     _mark_pending_apply,
+    _restart_observed,
+    _set_restart_waiting,
     create_app,
 )
 
@@ -731,6 +733,97 @@ def test_pending_apply_ack_does_not_delete_a_concurrent_publication(tmp_path):
         pending = json.loads(db.get(Setting, "asterisk_apply_pending").value)
     assert injected
     assert pending["generation"] == publication["generation"]
+
+
+def test_restart_waiting_update_does_not_overwrite_a_newer_publication(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    state = _mark_pending_apply(settings.database, "restart")
+    engine = session_factory(settings.database).kw["bind"]
+    publication = {"generation": state["generation"] + 1,
+                   "level": "reload", "restart_waiting": False}
+    injected = False
+
+    def publish_before_update(connection, cursor, statement, _parameters, _context, _executemany):
+        nonlocal injected
+        if not injected and statement.lstrip().upper().startswith("UPDATE SETTINGS SET VALUE"):
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (json.dumps(publication), "asterisk_apply_pending"))
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (str(publication["generation"]), "asterisk_apply_generation"))
+            injected = True
+
+    event.listen(engine, "before_cursor_execute", publish_before_update)
+    try:
+        _set_restart_waiting(settings.database, state["generation"], True)
+    finally:
+        event.remove(engine, "before_cursor_execute", publish_before_update)
+
+    with session_factory(settings.database)() as db:
+        pending = json.loads(db.get(Setting, "asterisk_apply_pending").value)
+    assert injected
+    assert pending == publication
+
+
+def test_settings_displays_effective_iax_bindport_without_managed_setting(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    with session_factory(settings.database).begin() as db:
+        db.add(CustomValue(file_name="iax.conf", section="general", key="bindport",
+                           value="4570", secret=False))
+
+    response = client.get("/settings")
+
+    assert response.status_code == 200
+    assert b'value="4570"' in response.data
+
+
+def test_usbradio_signal_query_uses_configured_channel_device(tmp_path, monkeypatch):
+    from asterisk_node_manager import web as web_module
+
+    calls = []
+
+    class CapturingQueue:
+        def __init__(self, *_args, **_kwargs):
+            self.completion_callback = None
+
+        def submit_query(self, actor, query, *, node_number=None, device=None):
+            calls.append((actor, query, node_number, device))
+            return {"task_id": "test-task", "status": "queued"}
+
+    monkeypatch.setattr(web_module, "LiveTaskQueue", CapturingQueue)
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    with session_factory(settings.database).begin() as db:
+        db.add(Node(node_number=1998, name="Radio node", rxchannel="Radio/radio0"))
+
+    response = client.post("/api/live-operations", json={
+        "driver": "asterisk", "operation": "query", "setting": "usbradio_signal",
+        "node_number": "1998",
+    })
+
+    assert response.status_code == 202
+    assert calls == [("demo", "usbradio_signal", 1998, "radio0")]
+
+
+@pytest.mark.parametrize("baseline,uptime,observed", [
+    (500, None, False),
+    (500, 500, False),
+    (500, 499, True),
+    (None, 1, False),
+    (True, 0, False),
+])
+def test_restart_requires_measured_uptime_reset(baseline, uptime, observed):
+    assert _restart_observed(baseline, uptime) is observed
 
 
 def test_iax_editor_uses_existing_effective_bindport_without_managed_setting(tmp_path):

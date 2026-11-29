@@ -25,7 +25,7 @@ from pathlib import Path
 from flask import Flask, abort, redirect, render_template, request, send_file, session, url_for
 from flask import jsonify
 from flask_bootstrap import Bootstrap5
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from waitress import serve
 
 from .config import Settings, load_settings
@@ -190,9 +190,19 @@ def _active_usb_assignments(db, driver: str) -> list[dict[str, str | int]]:
     return assignments
 
 
-def _module_lock_reason(db, module: str) -> str | None:
+def _module_lock_reason(db, module: str, settings: Settings) -> str | None:
     nodes = db.scalars(select(Node)).all()
-    networks = db.scalars(select(Network)).all()
+    stored_settings = {row.key: row.value for row in db.scalars(select(Setting))}
+    advanced_networks = (settings.network_profiles_enabled
+                         and stored_settings.get("advanced_node_networks", "false").lower() == "true")
+    default_key = (stored_settings.get("default_network_key") or settings.default_network
+                   if advanced_networks else settings.default_network)
+    default_network = db.scalar(select(Network).where(Network.stable_key == default_key))
+    active_networks = [
+        node.network if advanced_networks and node.network else default_network
+        for node in nodes
+    ] if nodes else [default_network]
+    active_networks = [network for network in active_networks if network is not None]
     node_defaults = _stored_defaults(db, "rpt.conf")
     channels = [node_config_values(node, node_defaults)["rxchannel"] for node in nodes]
     peers_exist = db.scalar(select(PeerMapping.node_id).limit(1)) is not None
@@ -201,8 +211,13 @@ def _module_lock_reason(db, module: str) -> str | None:
         "bridge_softmix.so": (bool(nodes), "The app_rpt repeater service uses the softmix bridge. Remove all Nodes to disable it."),
         "chan_bridge_media.so": (bool(nodes), "The app_rpt repeater service uses the bridge media channel. Remove all Nodes to disable it."),
         "chan_iax2.so": (bool(nodes or peers_exist), "Configured Nodes or Peer Mappings use IAX. Remove those configurations to disable it."),
-        "res_curl.so": (any(network.http_registration_server for network in networks), "An enabled network profile uses HTTP registration. Disable HTTP registration in that profile to disable it."),
-        "res_rpt_http_registrations.so": (any(network.http_registration_server for network in networks), "An enabled network profile uses HTTP registration. Disable HTTP registration in that profile to disable it."),
+        "res_curl.so": (any(network_fields(network)["registration_method"] == "http"
+                            and network_fields(network)["http_registration_server"]
+                            for network in active_networks), "An enabled network profile uses HTTP registration. Disable HTTP registration in that profile to disable it."),
+        "res_rpt_http_registrations.so": (any(
+            network_fields(network)["registration_method"] == "http"
+            and network_fields(network)["http_registration_server"]
+            for network in active_networks), "An enabled network profile uses HTTP registration. Disable HTTP registration in that profile to disable it."),
         "chan_simpleusb.so": (any(channel.startswith("SimpleUSB/") for channel in channels), "A configured Node uses the SimpleUSB interface. Change that Node's interface to disable it."),
         "chan_usbradio.so": (any(channel.startswith("Radio/") for channel in channels), "A configured Node uses the USBRadio interface. Change that Node's interface to disable it."),
         "chan_voter.so": (any(channel.startswith("Voter/") for channel in channels), "A configured Node uses the Voter interface. Change that Node's interface to disable it."),
@@ -287,7 +302,11 @@ def _set_restart_waiting(database, generation: int, waiting: bool) -> None:
             return
         if state.get("generation") == generation:
             state["restart_waiting"] = waiting
-            row.value = json.dumps(state)
+            result = db.execute(update(Setting).where(
+                Setting.key == PENDING_APPLY_KEY, Setting.value == row.value
+            ).values(value=json.dumps(state)))
+            if result.rowcount != 1:
+                return
 
 
 def _asterisk_available(asterisk_socket: Path) -> bool:
@@ -318,6 +337,12 @@ def _asterisk_uptime_seconds(settings: Settings) -> int | None:
         if unit in units:
             total += int(fields[0]) * units[unit]
     return total
+
+
+def _restart_observed(baseline: int | None, uptime: int | None) -> bool:
+    """Require a measured uptime reset; disconnect or a missing baseline is inconclusive."""
+    return (isinstance(baseline, int) and not isinstance(baseline, bool)
+            and uptime is not None and uptime < baseline)
 
 
 def _handle_shutdown(signum, _frame):
@@ -409,7 +434,6 @@ def create_app(settings: Settings | None = None) -> Flask:
 
         def monitor():
             baseline = task.get("baseline_uptime")
-            saw_disconnect = False
             try:
                 for _attempt in range(3600):
                     current = live_tasks.get(task_id, actor or "")
@@ -422,9 +446,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                         _set_restart_waiting(settings.database, generation, False)
                         return
                     uptime = _asterisk_uptime_seconds(settings)
-                    if uptime is None:
-                        saw_disconnect = True
-                    elif saw_disconnect or (isinstance(baseline, int) and uptime < baseline):
+                    if _restart_observed(baseline, uptime):
                         _acknowledge_pending_apply(settings.database, "restart", generation)
                         return
                     time.sleep(1)
@@ -775,11 +797,11 @@ def create_app(settings: Settings | None = None) -> Flask:
             modules = [directive for directive in directives if not directive.is_deleted]
             module_rows = [{
                 "directive": directive,
-                "locked_reason": _module_lock_reason(db, directive.effective_module),
+                "locked_reason": _module_lock_reason(db, directive.effective_module, settings),
             } for directive in modules]
-            bind_port = db.get(Setting, "iax_bind_port")
+            bind_port = effective_iax_bind_port(db)
         return render_template("settings.html", module_rows=module_rows,
-                               iax_bind_port=bind_port.value if bind_port else "4569")
+                               iax_bind_port=bind_port)
 
     @app.post("/settings")
     @write_required
@@ -1538,10 +1560,13 @@ def create_app(settings: Settings | None = None) -> Flask:
                         node_number = int(node_number)
                         with sessions() as db:
                             node = db.scalar(select(Node).where(Node.node_number == node_number))
-                            if node is None or not (node.rxchannel or "").startswith("Radio/"):
+                            channel = node_config_values(node, _stored_defaults(db, "rpt.conf"))["rxchannel"] \
+                                if node is not None else ""
+                            if not channel.startswith("Radio/"):
                                 raise OperationError("Choose a configured USBRadio Node.")
+                            device = channel.removeprefix("Radio/") or str(node_number)
                         task = live_tasks.submit_query(current_user() or "", query,
-                                                       node_number=node_number)
+                                                       node_number=node_number, device=device)
                     else:
                         task = live_tasks.submit_query(current_user() or "", query)
                 except OperationError as exc:

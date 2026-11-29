@@ -256,15 +256,22 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 custom = [line for line in custom_lines if line.file_name == filename]
                 values, custom = _expand_asterisk_templates(values, custom)
             if filename == "modules.conf":
+                effective_network_profiles = (
+                    [node_profiles[node.node_number] for node in nodes]
+                    if nodes else ([network_fields(default_profile)] if default_profile else [])
+                )
+                http_registration_enabled = any(
+                    profile.get("registration_method", "http") == "http"
+                    and profile.get("http_registration_server")
+                    for profile in effective_network_profiles
+                )
                 active_module_actions = {
                     "app_rpt.so": "require" if nodes else None,
                     "bridge_softmix.so": "require" if nodes else None,
                     "chan_bridge_media.so": "require" if nodes else None,
                     "chan_iax2.so": "require" if nodes or peer_mappings else None,
-                    "res_curl.so": "require" if any(network.http_registration_server
-                                                       for network in session.scalars(select(Network))) else None,
-                    "res_rpt_http_registrations.so": "require" if any(
-                        network.http_registration_server for network in session.scalars(select(Network))) else None,
+                    "res_curl.so": "require" if http_registration_enabled else "noload",
+                    "res_rpt_http_registrations.so": "require" if http_registration_enabled else "noload",
                     "chan_simpleusb.so": "load" if any(
                         node_config_values(node, node_defaults)["rxchannel"].startswith("SimpleUSB/")
                         for node in nodes) else "noload",

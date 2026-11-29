@@ -313,6 +313,23 @@ def test_managed_iax_bindport_overrides_unmanaged_file_values(database):
     assert "bindport = 4572" not in rendered
 
 
+def test_http_modules_are_not_required_for_profiles_using_iax_registration(database):
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as session:
+            session.add(Network(
+                stable_key="iax-only", name="IAX only", schema_version=2,
+                registration_method="iax", http_registration_server="unused.example.net",
+                iax_registration_server="iax.example.net", iax_registration_port=4569,
+            ))
+        modules = render_database(database, default_network="iax-only")["modules.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+    assert "require => res_curl.so" not in modules
+    assert "require => res_rpt_http_registrations.so" not in modules
+
+
 def test_asterisk_section_inheritance_is_expanded_without_emitting_templates(database):
     sessions = session_factory(database)
     try:
