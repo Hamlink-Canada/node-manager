@@ -36,7 +36,8 @@ from .database import (acquire_database_write_lock, database_exists, database_wr
                        is_memory_database, release_database_write_lock, restore_sqlite_snapshot,
                        session_factory, sqlite_snapshot)
 from .asterisk_config import SECRET_VALUE, is_asterisk_include, is_secret_key, parse_config
-from .generate import GENERATED_FILES, effective_iax_bind_port, render_database
+from .generate import (GENERATED_FILES, effective_iax_bind_port, http_registration_enabled,
+                       render_database)
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node, Setting,
                      ModuleDirective, PeerMapping, SimpleUSBSettings, USBRadioSettings)
 from .structured_config import (parse_extension_rule, parse_module_directive,
@@ -198,11 +199,23 @@ def _module_lock_reason(db, module: str, settings: Settings) -> str | None:
     default_key = (stored_settings.get("default_network_key") or settings.default_network
                    if advanced_networks else settings.default_network)
     default_network = db.scalar(select(Network).where(Network.stable_key == default_key))
-    active_networks = [
-        node.network if advanced_networks and node.network else default_network
-        for node in nodes
-    ] if nodes else [default_network]
-    active_networks = [network for network in active_networks if network is not None]
+    effective_profiles = {}
+    for node in nodes:
+        network = node.network if advanced_networks and node.network else default_network
+        if network is not None:
+            effective_profiles[node.node_number] = network_fields(network)
+    fallback_profiles = ([network_fields(default_network)]
+                         if not nodes and default_network else [])
+    preserved_registration_lines = [
+        line.content for line in db.scalars(select(CustomLine).where(
+            CustomLine.file_name.in_(("iax.conf", "rpt_http_registrations.conf")),
+            CustomLine.is_deleted.is_(False),
+        )) if re.match(r"^\s*register\s*(?:=>|=)", line.content, re.IGNORECASE)
+    ]
+    http_registration_required = http_registration_enabled(
+        effective_profiles, fallback_profiles=fallback_profiles,
+        registration_lines=preserved_registration_lines,
+    )
     node_defaults = _stored_defaults(db, "rpt.conf")
     channels = [node_config_values(node, node_defaults)["rxchannel"] for node in nodes]
     peers_exist = db.scalar(select(PeerMapping.node_id).limit(1)) is not None
@@ -211,13 +224,8 @@ def _module_lock_reason(db, module: str, settings: Settings) -> str | None:
         "bridge_softmix.so": (bool(nodes), "The app_rpt repeater service uses the softmix bridge. Remove all Nodes to disable it."),
         "chan_bridge_media.so": (bool(nodes), "The app_rpt repeater service uses the bridge media channel. Remove all Nodes to disable it."),
         "chan_iax2.so": (bool(nodes or peers_exist), "Configured Nodes or Peer Mappings use IAX. Remove those configurations to disable it."),
-        "res_curl.so": (any(network_fields(network)["registration_method"] == "http"
-                            and network_fields(network)["http_registration_server"]
-                            for network in active_networks), "An enabled network profile uses HTTP registration. Disable HTTP registration in that profile to disable it."),
-        "res_rpt_http_registrations.so": (any(
-            network_fields(network)["registration_method"] == "http"
-            and network_fields(network)["http_registration_server"]
-            for network in active_networks), "An enabled network profile uses HTTP registration. Disable HTTP registration in that profile to disable it."),
+        "res_curl.so": (http_registration_required, "An enabled HTTP registration uses this module. Disable HTTP registration or remove the preserved HTTP registration line to disable it."),
+        "res_rpt_http_registrations.so": (http_registration_required, "An enabled HTTP registration uses this module. Disable HTTP registration or remove the preserved HTTP registration line to disable it."),
         "chan_simpleusb.so": (any(channel.startswith("SimpleUSB/") for channel in channels), "A configured Node uses the SimpleUSB interface. Change that Node's interface to disable it."),
         "chan_usbradio.so": (any(channel.startswith("Radio/") for channel in channels), "A configured Node uses the USBRadio interface. Change that Node's interface to disable it."),
         "chan_voter.so": (any(channel.startswith("Voter/") for channel in channels), "A configured Node uses the Voter interface. Change that Node's interface to disable it."),
@@ -855,8 +863,9 @@ def create_app(settings: Settings | None = None) -> Flask:
             directive = db.get(ModuleDirective, directive_id)
             if directive is None or directive.is_deleted:
                 abort(404)
-            if _module_lock_reason(db, directive.effective_module, settings):
-                abort(409, "This module is required by an enabled service or configured Node.")
+            lock_reason = _module_lock_reason(db, directive.effective_module, settings)
+            if lock_reason:
+                abort(409, lock_reason)
             if action == "restore_module":
                 if not directive.is_default:
                     directive.is_deleted = True

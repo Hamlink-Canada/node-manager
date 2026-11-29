@@ -854,6 +854,35 @@ def test_module_add_save_and_restore_actions_work(tmp_path):
     assert restored.status_code == 302
 
 
+def test_module_noload_is_rejected_for_preserved_http_registration(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated",
+                        network_profiles_enabled=True)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    with session_factory(settings.database).begin() as db:
+        network = Network(stable_key="http-fallback", name="HTTP fallback", schema_version=2,
+                          registration_method="http", http_registration_server="")
+        db.add(network)
+        db.add(Node(node_number=1997, name="HTTP node", rxchannel="Local/pseudo", network=network))
+        db.add(Setting(key="advanced_node_networks", value="true"))
+        db.add(CustomLine(file_name="iax.conf", section="general", line_number=10,
+                          content="register => 1997:secret@legacy.example.net"))
+        directive = db.scalar(select(ModuleDirective).where(
+            ModuleDirective.module == "res_rpt_http_registrations.so"))
+        directive_id = directive.id
+
+    response = client.post("/settings", data={
+        "action": "save_module", "module_id": str(directive_id),
+        "module": "res_rpt_http_registrations.so", "directive_action": "noload",
+    })
+
+    assert response.status_code == 409
+    assert b"preserved HTTP registration line" in response.data
+
+
 def test_iax_editor_uses_existing_effective_bindport_without_managed_setting(tmp_path):
     settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
                         demo_output_directory=tmp_path / "generated")
