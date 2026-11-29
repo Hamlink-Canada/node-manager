@@ -229,6 +229,9 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 for value in custom_values:
                     if value.file_name == filename:
                         merged_values.setdefault(value.section, {})[value.key] = value
+                if filename == "iax.conf" and settings.get("iax_bind_port"):
+                    merged_values.setdefault("general", {})["bindport"] = SimpleNamespace(
+                        value=settings["iax_bind_port"], secret=False)
                 values = [SimpleNamespace(file_name=filename, section=section, key=key,
                                           value=value.value if hasattr(value, "value") else value,
                                           secret=getattr(value, "secret", False))
@@ -258,7 +261,9 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                     if directive.is_deleted:
                         continue
                     module = directive.effective_module
-                    action = active_module_actions.get(module, directive.effective_action)
+                    action = (active_module_actions.get(module, directive.effective_action)
+                              if directive.is_default and not directive.is_custom
+                              else directive.effective_action)
                     custom.append(SimpleNamespace(
                         section=directive.section, line_number=directive.line_number,
                         content=f"{action} => {module}"))

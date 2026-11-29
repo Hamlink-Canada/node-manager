@@ -15,6 +15,11 @@ from .queries import execute_query
 logger = logging.getLogger(__name__)
 DRIVERS = {"simpleusb": SimpleUSBOperations, "usbradio": USBRadioOperations}
 OPERATIONS = {"list_devices", "discover_device", "discover_inventory", "read_settings", "read_signal", "set_value", "reload_driver"}
+ASTERISK_CONTROL_COMMANDS = {
+    "reload_config": "core reload",
+    "restart": "core restart gracefully",
+    "force_restart": "core restart now",
+}
 
 
 def operation_names() -> dict[str, tuple[str, ...]]:
@@ -88,3 +93,11 @@ def execute_operation(asterisk_socket: Path, driver: str, operation: str,
 def execute_asterisk_query(asterisk_socket: Path, query: str) -> dict[str, str]:
     """Run a named read-only Asterisk query through the shared socket transport."""
     return execute_query(asterisk_socket, query)
+
+
+def execute_asterisk_control(asterisk_socket: Path, operation: str) -> dict[str, str]:
+    """Run one explicitly registered state-changing Asterisk command."""
+    command = ASTERISK_CONTROL_COMMANDS.get(operation)
+    if command is None:
+        raise OperationError("Choose a supported Asterisk control operation.")
+    return {"output": AsteriskSocket(asterisk_socket).run(command)}

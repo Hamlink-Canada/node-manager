@@ -1,0 +1,16 @@
+{% extends "layout.html" %}
+{% block title %}Asterisk Control · Asterisk Node Manager{% endblock %}
+{% block content %}
+<div class="mb-4"><p class="text-uppercase text-primary fw-semibold small mb-1">Tools</p><h1 class="h2 mb-1">Asterisk Control</h1><p class="text-body-secondary mb-0">Apply published configuration or restart Asterisk.</p></div>
+<section class="card shadow-sm"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Service connection</h2></div><div class="card-body">
+  {% if asterisk_responsive %}<p><span class="badge text-bg-success">Connected</span> Asterisk is responding on its control socket.</p>
+  {% else %}<p><span class="badge text-bg-secondary">Not responding</span> Control actions are unavailable while Asterisk is stopped because the socket cannot accept commands.</p>{% endif %}
+  {% if is_writer() %}<div class="d-flex flex-wrap align-items-center gap-2">
+    <button class="btn btn-outline-primary" type="button" data-system-operation="reload_config" {% if not asterisk_responsive %}disabled{% endif %}>Reload configuration</button>
+    <label class="form-check mb-0"><input class="form-check-input" type="checkbox" data-force-restart {% if not asterisk_responsive %}disabled{% endif %}> Force immediate restart</label>
+    <button class="btn btn-danger" type="button" data-system-operation="restart" {% if not asterisk_responsive %}disabled{% endif %}>Restart Asterisk</button>
+  </div><p class="form-text mt-3">Graceful restart blocks new calls until current calls finish. Force ends active calls immediately. Both require confirmation.</p>
+  <div class="mt-3" data-live-operation-result role="status" aria-live="polite"></div>
+  {% else %}<p class="mb-0">Only authorized writers can reload configuration or restart Asterisk.</p>{% endif %}
+</div></section>
+{% endblock %}

@@ -1,16 +1,83 @@
 {% extends "layout.html" %}
 {% block title %}Diagnostics · Asterisk Node Manager{% endblock %}
 {% block content %}
-<div class="mb-4"><p class="text-uppercase text-primary fw-semibold small mb-1">System status</p><h1 class="h2 mb-1">Read-only diagnostics</h1><p class="text-body-secondary mb-0">Run supported Asterisk commands and inspect their output.</p></div>
-<section class="card shadow-sm">
-  <div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between gap-2"><h2 class="h5 mb-0">Asterisk CLI</h2><span class="badge text-bg-secondary">Asterisk Node Manager {{ app_version }}</span></div>
-  <div class="card-body">
-    <form class="row g-3 align-items-end" method="post">
-      <div class="col-md-8"><label class="form-label" for="diagnostic-command">Asterisk command</label><select class="form-select" id="diagnostic-command" name="command">{% for command in choices %}<option {% if command == selected %}selected{% endif %}>{{ command }}</option>{% endfor %}</select></div>
-      <div class="col-md-4"><button class="btn btn-primary w-100" type="submit">Run diagnostic</button></div>
-    </form>
-    {% if error %}<div class="alert alert-danger mt-4" role="alert">{{ error }}</div>{% endif %}
-    {% if output is not none %}<div class="mt-4"><h3 class="h6">Command output</h3><pre class="terminal-output mb-0">{{ output }}</pre></div>{% endif %}
+<div class="mb-4">
+  <p class="text-uppercase text-primary fw-semibold small mb-1">System status</p>
+  <h1 class="h2 mb-1">Read-only diagnostics</h1>
+  <p class="text-body-secondary mb-0">Inspect the host, check configured network targets, read service logs, and run supported Asterisk queries.</p>
+</div>
+
+<div class="row g-4">
+  <div class="col-12">
+    <section class="card shadow-sm">
+      <div class="card-header bg-white py-3 d-flex flex-wrap justify-content-between gap-2"><h2 class="h5 mb-0">System overview</h2><span class="badge text-bg-secondary">Asterisk Node Manager {{ app_version }}</span></div>
+      <div class="card-body">
+        <dl class="row mb-0">
+          <dt class="col-sm-3">Node Manager</dt><dd class="col-sm-9">{{ system.node_manager_version }}</dd>
+          <dt class="col-sm-3">Asterisk</dt><dd class="col-sm-9">{{ system.asterisk_version }}</dd>
+          <dt class="col-sm-3">Operating system</dt><dd class="col-sm-9">{{ system.operating_system }}</dd>
+          <dt class="col-sm-3">Python</dt><dd class="col-sm-9">{{ system.python_version }}</dd>
+          <dt class="col-sm-3">Uptime</dt><dd class="col-sm-9">{{ system.uptime }}</dd>
+          <dt class="col-sm-3">Load average</dt><dd class="col-sm-9">{{ system.load }}</dd>
+          <dt class="col-sm-3">Memory</dt><dd class="col-sm-9">{{ system.memory }}</dd>
+          <dt class="col-sm-3">Root filesystem</dt><dd class="col-sm-9">{{ system.disk }}</dd>
+          <dt class="col-sm-3">DNS resolvers</dt><dd class="col-sm-9">{{ system.dns }}</dd>
+          <dt class="col-sm-3">Installed packages</dt><dd class="col-sm-9">{% for name, version in system.packages.items() %}<span class="me-3">{{ name }}: {{ version }}</span>{% else %}Unavailable{% endfor %}</dd>
+        </dl>
+        <h3 class="h6 mt-4">Network interfaces</h3>
+        <ul class="mb-3">{% for interface in system.interfaces %}<li><code>{{ interface.name }}</code>: {{ interface.addresses }}</li>{% else %}<li>Unavailable</li>{% endfor %}</ul>
+        <h3 class="h6">Routes</h3>
+        <ul class="mb-0">{% for route in system.routes %}<li><code>{{ route }}</code></li>{% endfor %}</ul>
+      </div>
+    </section>
   </div>
-</section>
+
+  <div class="col-lg-6">
+    <section class="card shadow-sm h-100">
+      <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Configured connectivity</h2></div>
+      <div class="card-body">
+        <p class="text-body-secondary">Checks use DNS and registration targets from configured network profiles.</p>
+        {% if connectivity %}
+        <div class="table-responsive"><table class="table table-sm align-middle mb-0"><thead><tr><th>Network</th><th>Target</th><th>Result</th></tr></thead><tbody>
+          {% for check in connectivity %}<tr><td>{{ check.network }}</td><td><span class="d-block">{{ check.kind }}</span><code>{{ check.target }}</code></td><td>{{ check.result }}</td></tr>{% endfor %}
+        </tbody></table></div>
+        {% else %}<p class="mb-0">No DNS or registration targets are configured.</p>{% endif %}
+      </div>
+    </section>
+  </div>
+
+  <div class="col-lg-6">
+    <section class="card shadow-sm h-100">
+      <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Asterisk read-only queries</h2></div>
+      <div class="card-body">
+        <form class="row g-3 align-items-end" data-query-form>
+          <div class="col-12"><label class="form-label" for="diagnostic-query">Query</label><select class="form-select" id="diagnostic-query" name="query">
+            {% for key, label in query_choices.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+            {% if radio_nodes %}<option value="usbradio_signal">USBRadio signal</option>{% endif %}
+          </select></div>
+          {% if radio_nodes %}<div class="col-12" data-usbradio-node-field hidden><label class="form-label" for="diagnostic-node">USBRadio Node</label><select class="form-select" id="diagnostic-node" name="node_number" disabled>{% for node in radio_nodes %}<option value="{{ node.node_number }}">{{ node.node_number }} · {{ node.name }}</option>{% endfor %}</select></div>{% endif %}
+          <div class="col-12"><button class="btn btn-primary" type="submit">Run query</button></div>
+        </form>
+        <pre class="terminal-output mt-3 mb-0" data-query-result aria-live="polite">Choose a query to view its output.</pre>
+      </div>
+    </section>
+  </div>
+
+  <div class="col-12">
+    <section class="card shadow-sm">
+      <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Service logs</h2></div>
+      <div class="card-body">
+        <form class="row g-3 align-items-end" method="get" data-log-window>
+          <div class="col-sm-5"><label class="form-label" for="log-source">Service</label><select class="form-select" id="log-source" name="log_source">{% for key, unit in log_sources.items() %}<option value="{{ key }}" {% if key == log_source %}selected{% endif %}>{{ 'Asterisk' if key == 'asterisk' else 'Node Manager' }} ({{ unit }})</option>{% endfor %}</select></div>
+          <div class="col-sm-4"><label class="form-label" for="log-window">Window</label><select class="form-select" id="log-window" name="log_window">{% for key, selection in log_windows.items() %}<option value="{{ key }}" {% if key == log_window %}selected{% endif %}>{% if selection[0] == 'lines' %}Last {{ selection[1] }} lines{% elif selection[1] == 1 %}Last 1 minute{% else %}Last {{ selection[1] }} minutes{% endif %}</option>{% endfor %}</select></div>
+          <div class="col-sm-3"><button class="btn btn-outline-primary w-100" type="submit">Read logs</button></div>
+        </form>
+        {% if log_error %}<div class="alert alert-warning mt-3 mb-0" role="alert">{{ log_error }}</div>{% else %}
+        <div class="d-flex justify-content-end mt-3"><a class="btn btn-sm btn-outline-secondary" href="{{ url_for('download_diagnostic_logs', log_source=log_source, log_window=log_window) }}">Download log output</a></div>
+        <pre class="terminal-output mt-3 mb-0">{{ log_output or 'No log entries in this window.' }}</pre>
+        {% endif %}
+      </div>
+    </section>
+  </div>
+</div>
 {% endblock %}

@@ -36,6 +36,7 @@
               {% if is_writer() %}<li><a class="dropdown-item" href="{{ url_for('node_setup') }}">Guided node setup</a></li>{% endif %}
             </ul>
           </li>
+          <li class="nav-item"><a class="nav-link" href="{{ url_for('settings_page') }}">Settings</a></li>
           {% if network_profiles_enabled %}
           <li class="nav-item dropdown">
             <button class="nav-link dropdown-toggle" type="button" id="networksMenu" data-bs-toggle="dropdown" aria-expanded="false">Networks</button>
@@ -52,6 +53,7 @@
             <button class="nav-link dropdown-toggle" type="button" id="toolsMenu" data-bs-toggle="dropdown" aria-expanded="false">Tools</button>
             <ul class="dropdown-menu" aria-labelledby="toolsMenu">
               <li><a class="dropdown-item" href="{{ url_for('files') }}">Configuration files</a></li>
+              <li><a class="dropdown-item" href="{{ url_for('asterisk_control_page') }}">Asterisk Control</a></li>
               <li><a class="dropdown-item" href="{{ url_for('diagnostics') }}">Diagnostics</a></li>
               <li><a class="dropdown-item" href="{{ url_for('changes_page') }}">Recent changes</a></li>
               {% if is_writer() %}<li><a class="dropdown-item" href="{{ url_for('backup_restore_page') }}">Backup &amp; Restore</a></li>{% endif %}
@@ -75,6 +77,25 @@
     </div>
   </nav>
 
+  {% if pending_apply_state %}
+  <div class="container pt-3">
+    <section class="alert alert-warning d-flex flex-wrap align-items-center justify-content-between gap-3 mb-0" role="status" aria-live="polite">
+      <div><strong>Asterisk configuration is not active yet.</strong>
+        {% if pending_apply_state.level == 'restart' %}Restart Asterisk to apply the saved IAX bind port and other pending changes.{% else %}Reload Asterisk configuration to apply your saved changes.{% endif %}
+        {% if pending_apply_state.restart_waiting %}<div class="small mt-1">Asterisk restart is waiting for active calls to finish or for the service to reconnect.</div>{% endif %}
+      </div>
+      {% if is_writer() %}
+      <div class="d-flex flex-wrap align-items-center gap-2">
+        <button class="btn btn-sm btn-outline-dark" type="button" data-system-operation="reload_config" {% if not asterisk_responsive %}disabled title="Asterisk is not responding on its control socket."{% endif %}>Reload</button>
+        <label class="form-check mb-0 small"><input class="form-check-input" type="checkbox" data-force-restart {% if not asterisk_responsive %}disabled{% endif %}> Force immediate restart</label>
+        <button class="btn btn-sm btn-dark" type="button" data-system-operation="restart" {% if not asterisk_responsive %}disabled title="Asterisk is not responding on its control socket."{% endif %}>Restart</button>
+      </div>
+      {% endif %}
+      <div class="w-100 small" data-live-operation-result role="status"></div>
+    </section>
+  </div>
+  {% endif %}
+
   <main class="container py-4 py-lg-5">
     {% with messages = get_flashed_messages(with_categories=true) %}
       {% for category, message in messages %}
@@ -95,6 +116,105 @@
     document.querySelectorAll('[data-bs-toggle="tooltip"]').forEach((element) => {
       new bootstrap.Tooltip(element);
     });
+
+    const pollLiveTask = async (taskId, resultElement, reloadOnSuccess = true) => {
+      for (let attempt = 0; attempt < 120; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
+        const response = await fetch(`/api/live-operations/${taskId}`, {headers: {"Accept": "application/json"}});
+        const task = await response.json();
+        if (!response.ok) throw new Error(task.error || "Could not check the operation status.");
+        if (["succeeded", "failed", "outcome_unknown"].includes(task.status)) {
+          resultElement.textContent = task.error || task.warning || task.result?.output || "Operation finished.";
+          if (task.status === "succeeded" && reloadOnSuccess) window.setTimeout(() => window.location.reload(), 700);
+          return;
+        }
+      }
+      resultElement.textContent = "The operation is still running. Its status will remain visible after refresh.";
+    };
+
+    document.querySelectorAll("[data-system-operation]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const operation = button.dataset.systemOperation;
+        const force = operation === "restart" && document.querySelector("[data-force-restart]")?.checked;
+        const prompt = force
+          ? "Force an immediate Asterisk restart? Active calls will end."
+          : operation === "restart"
+            ? "Request a graceful Asterisk restart? New calls will be refused while active calls finish."
+            : "Reload Asterisk configuration now?";
+        if (!window.confirm(prompt)) return;
+        const resultElement = document.querySelector("[data-live-operation-result]") || button.parentElement;
+        resultElement.textContent = "Submitting operation…";
+        button.disabled = true;
+        try {
+          const response = await fetch("{{ url_for('submit_live_operation') }}", {
+            method: "POST", headers: {"Content-Type": "application/json", "Accept": "application/json"},
+            body: JSON.stringify({driver: "asterisk", operation: force ? "force_restart" : operation})
+          });
+          const task = await response.json();
+          if (!response.ok) throw new Error(task.error || "Could not submit the operation.");
+          resultElement.textContent = "Operation queued…";
+          await pollLiveTask(task.task_id, resultElement, true);
+        } catch (error) {
+          resultElement.textContent = error.message;
+          button.disabled = false;
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-query-form]").forEach((form) => {
+      const querySelect = form.querySelector('[name="query"]');
+      const nodeField = form.querySelector("[data-usbradio-node-field]");
+      const nodeSelect = nodeField?.querySelector('[name="node_number"]');
+      const updateRadioNodeField = () => {
+        const visible = querySelect?.value === "usbradio_signal";
+        if (nodeField) nodeField.hidden = !visible;
+        if (nodeSelect) {
+          nodeSelect.disabled = !visible;
+          nodeSelect.required = visible;
+        }
+      };
+      querySelect?.addEventListener("change", updateRadioNodeField);
+      updateRadioNodeField();
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const formData = new FormData(form);
+        const query = String(formData.get("query") || "");
+        const resultElement = document.querySelector("[data-query-result]");
+        const payload = {driver: "asterisk", operation: "query", setting: query};
+        if (query === "usbradio_signal") payload.node_number = Number(formData.get("node_number"));
+        resultElement.textContent = "Running diagnostic…";
+        try {
+          const response = await fetch("{{ url_for('submit_live_operation') }}", {
+            method: "POST", headers: {"Content-Type": "application/json", "Accept": "application/json"},
+            body: JSON.stringify(payload)
+          });
+          const task = await response.json();
+          if (!response.ok) throw new Error(task.error || "Could not submit the diagnostic.");
+          await pollLiveTask(task.task_id, resultElement, false);
+        } catch (error) {
+          resultElement.textContent = error.message;
+        }
+      });
+    });
+
+    document.querySelectorAll("[data-log-window]").forEach((form) => {
+      form.addEventListener("change", () => form.requestSubmit());
+    });
+
+    if (document.querySelector("[data-system-operation]")) {
+      window.setInterval(async () => {
+        try {
+          const response = await fetch("{{ url_for('configuration_apply_state') }}", {
+            headers: {"Accept": "application/json"}
+          });
+          if (!response.ok) return;
+          const state = await response.json();
+          if (!state.pending_apply_state) window.location.reload();
+        } catch (_error) {
+          // Keep the pending banner visible if status cannot be checked.
+        }
+      }, 5000);
+    }
   </script>
   {% block scripts %}{% endblock %}
 </body>

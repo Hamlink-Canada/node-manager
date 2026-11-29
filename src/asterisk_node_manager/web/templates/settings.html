@@ -1,0 +1,36 @@
+{% extends "layout.html" %}
+{% block title %}Settings · Asterisk Node Manager{% endblock %}
+{% block content %}
+<div class="mb-4"><p class="text-uppercase text-primary fw-semibold small mb-1">Asterisk configuration</p><h1 class="h2 mb-1">Settings</h1><p class="text-body-secondary mb-0">Manage module loading directives and the global IAX bind port.</p></div>
+
+<section class="card shadow-sm mb-4">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Global IAX bind port</h2></div>
+  <div class="card-body">
+    {% if is_writer() %}
+    <form method="post" action="{{ url_for('save_settings') }}" class="row g-3 align-items-end">
+      <input type="hidden" name="action" value="save_port">
+      <div class="col-sm-4 col-md-3"><label class="form-label" for="iax-bind-port">Port</label><input class="form-control" id="iax-bind-port" name="iax_bind_port" type="number" min="1" max="65535" value="{{ iax_bind_port }}" required></div>
+      <div class="col-sm-5 col-md-4"><p class="form-text mb-0">Default: 4569. Asterisk must restart before a changed port takes effect.</p></div>
+      <div class="col-sm-3"><button class="btn btn-primary" type="submit">Save port</button></div>
+    </form>
+    {% else %}<p class="mb-0">Current port: <span class="font-monospace">{{ iax_bind_port }}</span></p>{% endif %}
+  </div>
+</section>
+
+<section class="card shadow-sm mb-4">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Module directives</h2></div>
+  <div class="card-body border-bottom text-body-secondary">Choose whether each Asterisk module loads, is excluded, or is required. Built-in defaults can be restored.</div>
+  {% if module_rows %}<div class="table-responsive"><table class="table table-hover align-middle mb-0">
+    <thead class="table-light"><tr><th>Module</th><th>Directive</th><th>Status</th>{% if is_writer() %}<th class="text-end">Actions</th>{% endif %}</tr></thead>
+    <tbody>{% for row in module_rows %}{% set directive = row.directive %}<tr>
+      <td><span class="font-monospace">{{ directive.effective_module }}</span>{% if directive.is_default %}<div class="small text-body-secondary">Built-in default: {{ directive.module }} · {{ directive.action }}</div>{% endif %}</td>
+      {% if is_writer() %}
+      <td><form id="module-{{ directive.id }}" method="post" action="{{ url_for('save_settings') }}"><input type="hidden" name="module_id" value="{{ directive.id }}"><input type="hidden" name="action" value="save_module"><input class="form-control form-control-sm mb-1" name="module" value="{{ directive.effective_module }}" aria-label="Module filename" {% if row.locked_reason %}disabled{% endif %}><select class="form-select form-select-sm" name="directive_action" aria-label="Module directive" {% if row.locked_reason %}disabled{% endif %}>{% for action in ['load', 'noload', 'require'] %}<option value="{{ action }}" {% if directive.effective_action == action %}selected{% endif %}>{{ action }}</option>{% endfor %}</select></form></td>
+      {% else %}<td>{{ directive.effective_action }}</td>{% endif %}
+      <td>{% if row.locked_reason %}<span class="badge text-bg-secondary" title="{{ row.locked_reason }}">Required</span><div class="small text-body-secondary">{{ row.locked_reason }}</div>{% elif directive.is_custom %}<span class="badge text-bg-info">Customized</span>{% else %}<span class="badge text-bg-light">Default</span>{% endif %}</td>
+      {% if is_writer() %}<td class="text-end text-nowrap">{% if not row.locked_reason %}<button class="btn btn-sm btn-primary" type="submit" form="module-{{ directive.id }}">Save</button>{% if directive.is_custom %}<form class="d-inline" method="post" action="{{ url_for('save_settings') }}"><input type="hidden" name="module_id" value="{{ directive.id }}"><input type="hidden" name="action" value="restore_module"><button class="btn btn-sm btn-outline-secondary" type="submit">{% if directive.is_default %}Restore{% else %}Remove{% endif %}</button></form>{% endif %}{% endif %}</td>{% endif %}
+    </tr>{% endfor %}</tbody>
+  </table></div>{% else %}<div class="card-body text-body-secondary">No module directives are configured.</div>{% endif %}
+  {% if is_writer() %}<div class="card-body border-top"><h3 class="h6">Add module directive</h3><form method="post" action="{{ url_for('save_settings') }}" class="row g-3 align-items-end"><input type="hidden" name="action" value="add_module"><div class="col-md-6"><label class="form-label" for="new-module">Module filename</label><input class="form-control font-monospace" id="new-module" name="module" placeholder="res_example.so" pattern="[A-Za-z0-9_.-]+\.so" required></div><div class="col-md-3"><label class="form-label" for="new-directive">Directive</label><select class="form-select" id="new-directive" name="directive_action"><option>load</option><option>noload</option><option>require</option></select></div><div class="col-md-3"><button class="btn btn-outline-primary" type="submit">Add directive</button></div></form></div>{% endif %}
+</section>
+{% endblock %}

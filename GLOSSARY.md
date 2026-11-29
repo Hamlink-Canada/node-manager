@@ -52,6 +52,12 @@ A temporary change to an Asterisk USB radio driver's runtime tuning values.
 Live tuning is not saved to the configuration database and is lost when
 Asterisk reloads; save the desired value in the web app to make it persistent.
 
+### Pending configuration
+
+Generated Asterisk configuration that has been published by the manager but
+has not yet been applied by a reload or restart. A pending change may require a
+configuration reload or a full service restart.
+
 ### Network Profile
 
 A named set of network-specific settings used to generate node configuration.
