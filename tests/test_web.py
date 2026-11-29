@@ -14,7 +14,7 @@ from asterisk_node_manager.database import (
 )
 from asterisk_node_manager.migrate import upgrade_database
 from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, CustomValue, Network,
-                                          Node, PeerMapping, Setting, SimpleUSBSettings,
+                                          ModuleDirective, Node, PeerMapping, Setting, SimpleUSBSettings,
                                           USBRadioSettings)
 from asterisk_node_manager.web import (
     _acknowledge_pending_apply,
@@ -824,6 +824,34 @@ def test_usbradio_signal_query_uses_configured_channel_device(tmp_path, monkeypa
 ])
 def test_restart_requires_measured_uptime_reset(baseline, uptime, observed):
     assert _restart_observed(baseline, uptime) is observed
+
+
+def test_module_add_save_and_restore_actions_work(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    added = client.post("/settings", data={
+        "action": "add_module", "module": "custom_test.so", "directive_action": "load",
+    })
+    with session_factory(settings.database)() as db:
+        directive = db.scalar(select(ModuleDirective).where(
+            ModuleDirective.module == "custom_test.so"))
+        directive_id = directive.id
+    saved = client.post("/settings", data={
+        "action": "save_module", "module_id": str(directive_id),
+        "module": "custom_test.so", "directive_action": "load",
+    })
+    restored = client.post("/settings", data={
+        "action": "restore_module", "module_id": str(directive_id),
+    })
+
+    assert added.status_code == 302
+    assert saved.status_code == 302
+    assert restored.status_code == 302
 
 
 def test_iax_editor_uses_existing_effective_bindport_without_managed_setting(tmp_path):

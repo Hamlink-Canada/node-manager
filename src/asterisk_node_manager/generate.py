@@ -265,6 +265,15 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                     and profile.get("http_registration_server")
                     for profile in effective_network_profiles
                 )
+                preserved_http_registration = any(
+                    (destination := _network_registration(line.content, node_profiles)) is not None
+                    and destination[0] == "rpt_http_registrations.conf"
+                    and bool(destination[2])
+                    for line in custom_lines
+                    if line.file_name in {"iax.conf", "rpt_http_registrations.conf"}
+                    and re.match(r"^\s*register\s*(?:=>|=)", line.content, re.IGNORECASE)
+                )
+                http_registration_enabled = http_registration_enabled or preserved_http_registration
                 active_module_actions = {
                     "app_rpt.so": "require" if nodes else None,
                     "bridge_softmix.so": "require" if nodes else None,

@@ -831,7 +831,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             if directive_action not in {"load", "noload", "require"}:
                 abort(400, "Choose load, noload, or require.")
             with sessions.begin() as db:
-                lock_reason = _module_lock_reason(db, module)
+                lock_reason = _module_lock_reason(db, module, settings)
                 if directive_action == "noload" and lock_reason:
                     abort(409, lock_reason)
                 existing = next((row for row in db.scalars(select(ModuleDirective)).all()
@@ -855,7 +855,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             directive = db.get(ModuleDirective, directive_id)
             if directive is None or directive.is_deleted:
                 abort(404)
-            if _module_lock_reason(db, directive.effective_module):
+            if _module_lock_reason(db, directive.effective_module, settings):
                 abort(409, "This module is required by an enabled service or configured Node.")
             if action == "restore_module":
                 if not directive.is_default:
@@ -876,7 +876,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                     abort(400, "Choose load, noload, or require.")
                 if not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}\.so", module):
                     abort(400, "Enter a valid Asterisk module filename ending in .so.")
-                lock_reason = _module_lock_reason(db, module)
+                lock_reason = _module_lock_reason(db, module, settings)
                 if directive_action == "noload" and lock_reason:
                     abort(409, lock_reason)
                 duplicate = next((row for row in db.scalars(select(ModuleDirective)).all()

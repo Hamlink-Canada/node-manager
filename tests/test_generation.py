@@ -330,6 +330,28 @@ def test_http_modules_are_not_required_for_profiles_using_iax_registration(datab
     assert "require => res_rpt_http_registrations.so" not in modules
 
 
+def test_http_modules_remain_loaded_for_preserved_http_registration(database):
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as session:
+            session.add(Network(
+                stable_key="http-fallback", name="HTTP fallback", schema_version=2,
+                registration_method="http", http_registration_server="",
+            ))
+            session.add(Node(node_number=4321, name="HTTP node", rxchannel="Local/pseudo"))
+            session.add(CustomLine(file_name="iax.conf", section="general", line_number=10,
+                                   content="register => 4321:secret@legacy.example.net"))
+        rendered = render_database(database, default_network="http-fallback")
+    finally:
+        sessions.kw["bind"].dispose()
+
+    modules = rendered["modules.conf"].decode()
+    registrations = rendered["rpt_http_registrations.conf"].decode()
+    assert "require => res_curl.so" in modules
+    assert "require => res_rpt_http_registrations.so" in modules
+    assert "register => 4321:secret@legacy.example.net" in registrations
+
+
 def test_asterisk_section_inheritance_is_expanded_without_emitting_templates(database):
     sessions = session_factory(database)
     try:
