@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import queue
+import re
 import threading
 import time
 import uuid
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -36,6 +37,8 @@ class TaskRequest:
     setting: str | None
     value: object
     confirm_transmit: bool = False
+    expected_devstr: str | None = None
+    expected_serial: str | None = None
 
 
 class LiveTaskQueue:
@@ -70,7 +73,8 @@ class LiveTaskQueue:
 
     def submit(self, actor: str, driver: str, operation: str, node_number: int | None,
                device: str | None, setting: str | None, value: object,
-               confirm_transmit: bool = False) -> dict:
+               confirm_transmit: bool = False, expected_devstr: str | None = None,
+               expected_serial: str | None = None) -> dict:
         if driver == "usbradio" and operation == "set_value" \
                 and setting in {"txvoice", "txtone"} and not confirm_transmit:
             raise OperationError("confirm_transmit is required because this setting keys the transmitter.")
@@ -89,7 +93,7 @@ class LiveTaskQueue:
             "_updated_monotonic": now,
         }
         task = TaskRequest(task_id, actor, driver, operation, node_number, device, setting, value,
-                           confirm_transmit)
+                           confirm_transmit, expected_devstr, expected_serial)
         with self._lock:
             try:
                 self._queue.put_nowait(task)
@@ -110,6 +114,14 @@ class LiveTaskQueue:
             self._tasks.move_to_end(task_id)
             return self._public(record)
 
+    def completion_time(self, task_id: str, actor: str) -> float | None:
+        """Return the monotonic completion time for an actor-owned terminal task."""
+        with self._lock:
+            record = self._tasks.get(task_id)
+            if record is None or record["actor"] != actor:
+                return None
+            return record.get("_completed_monotonic")
+
     def _work(self) -> None:
         while True:
             task = self._queue.get()
@@ -124,21 +136,30 @@ class LiveTaskQueue:
             self._audit("started", record)
             try:
                 if self.demo_mode:
+                    if task.operation == "set_value" and task.expected_devstr is not None:
+                        identity = self._mock(replace(task, operation="read_settings"))
+                        self._verify_identity(task, identity.get("output", ""))
                     result = self._mock(task)
                     result["simulated"] = True
                 else:
                     if task.operation in {"read_settings", "set_value"} \
                             and self.binding_validator is not None:
                         self.binding_validator(task)
+                    if task.operation == "set_value" and task.expected_devstr is not None:
+                        identity = execute_operation(self.asterisk_socket, task.driver,
+                                                     "read_settings", task.node_number, task.device)
+                        self._verify_identity(task, identity.get("output", ""))
                     if task.driver == "asterisk" and task.operation == "query":
                         result = execute_asterisk_query(self.asterisk_socket, task.setting or "")
                     else:
                         result = execute_operation(self.asterisk_socket, task.driver, task.operation,
                                                    task.node_number, task.device, task.setting, task.value)
                 with self._lock:
+                    completed = self.clock()
                     record.update(status="succeeded", result=result,
                                   updated_at=datetime.now(timezone.utc).isoformat(),
-                                  _updated_monotonic=self.clock())
+                                  _updated_monotonic=completed,
+                                  _completed_monotonic=completed)
                     self._tasks.move_to_end(task.task_id)
                     if task.operation == "set_value":
                         record.update(persisted=False,
@@ -158,9 +179,11 @@ class LiveTaskQueue:
             except Exception as exc:
                 outcome_unknown = isinstance(exc, OperationError) and exc.outcome_unknown
                 with self._lock:
+                    completed = self.clock()
                     record.update(status="outcome_unknown" if outcome_unknown else "failed", error=str(exc),
                                   updated_at=datetime.now(timezone.utc).isoformat(),
-                                  _updated_monotonic=self.clock())
+                                  _updated_monotonic=completed,
+                                  _completed_monotonic=completed)
                     if outcome_unknown:
                         record["warning"] = (
                             "The command may have changed live Asterisk state. Read the current settings "
@@ -182,6 +205,29 @@ class LiveTaskQueue:
                     "Device [1001] is assigned to device=unassigned card=-1"
                 )}
             return {"output": "Device [1002] is assigned to device=hw:3,0 card=3"}
+        if task.operation == "discover_inventory":
+            listing = self._mock(replace(task, operation="list_devices"))["output"]
+            devices = []
+            for match in re.finditer(r"^Device\s*\[(\d+)\]\s+is assigned to device=([^\s]+)",
+                                     listing, re.MULTILINE):
+                if match.group(2) == "unassigned":
+                    continue
+                number = int(match.group(1))
+                detail = self._mock(replace(task, operation="read_settings", node_number=number,
+                                            device=str(number)))["output"]
+                devstr = re.search(r"^Device String is (.+)$", detail, re.MULTILINE | re.IGNORECASE)
+                serial = re.search(r"^Device Serial is (.+)$", detail, re.MULTILINE | re.IGNORECASE)
+                devices.append({"node": number,
+                                "devstr": devstr.group(1).strip() if devstr else match.group(2),
+                                "serial": serial.group(1).strip() if serial else ""})
+            return {"devices": devices, "complete": True}
+        if task.operation == "discover_device":
+            listing = self._mock(replace(task, operation="list_devices"))
+            match = re.search(rf"^Device\s*\[{task.node_number}\]\s+is assigned to device=([^\s]+)",
+                              listing["output"], re.MULTILINE)
+            if match is None or match.group(1) == "unassigned":
+                raise OperationError(f"Node {task.node_number} has no assigned {task.driver} device.")
+            return self._mock(replace(task, operation="read_settings", device=str(task.node_number)))
         if task.operation == "reload_driver":
             for key in list(self._demo_values):
                 if key[0] == task.driver:
@@ -214,6 +260,7 @@ class LiveTaskQueue:
                 f"Rx Level currently set to {values['rxlevel']}\n"
                 f"Rx Squelch currently set to {values['rxsquelch']}\n"
                 f"Tx Voice Level currently set to {values['txvoice']}\n"
+                f"Aux Voice Level currently set to {values['auxvoice']}\n"
                 f"Tx Tone Level currently set to {values['txtone']}\n"
                 f"Current tx limiter setpoint: {values['txslimsp']}"
             )}
@@ -250,6 +297,18 @@ class LiveTaskQueue:
             "txslimsp": f"Current tx limiter setpoint: {task.value}",
         }
         return {"output": outputs[setting]}
+
+    @staticmethod
+    def _verify_identity(task: TaskRequest, output: str) -> None:
+        devstr = re.search(r"^Device String is (.+)$", output, re.MULTILINE | re.IGNORECASE)
+        serial = re.search(r"^Device Serial is (.+)$", output, re.MULTILINE | re.IGNORECASE)
+        current_devstr = devstr.group(1).strip() if devstr else ""
+        current_serial = serial.group(1).strip() if serial else ""
+        if (current_devstr != task.expected_devstr or
+                current_serial != (task.expected_serial or "")):
+            raise OperationError(
+                "The radio identity changed after it was read. Read current settings again before tuning."
+            )
 
     def _initial_demo_values(self, driver: str, device: str) -> dict[str, int]:
         """Return a complete per-device baseline for a demo driver."""

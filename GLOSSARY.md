@@ -17,6 +17,28 @@ configuration. It is not the registration identity term **Node ID**.
 
 _Avoid_: network-specific node number.
 
+### Radio Device
+
+A USB radio interface recognized by the SimpleUSB or USBRadio Asterisk channel
+driver.
+
+_Avoid_: host USB device, when referring to driver-known radio interfaces.
+
+### Device ID
+
+The identifier reported by an Asterisk channel driver for a Radio Device. It
+may be absent or change when the device's connection path changes.
+
+### Device Serial Number
+
+A serial value reported for a Radio Device, when available. It may be absent or
+duplicated.
+
+### Radio Device Assignment
+
+The association between a Node and the Radio Device used by its active USB
+radio interface. A Radio Device can be assigned to at most one active Node.
+
 ### Peer Mapping
 
 An administrator-managed association between a registration **Node ID** and the

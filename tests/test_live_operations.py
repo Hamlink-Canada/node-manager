@@ -8,6 +8,7 @@ from asterisk_node_manager.live_operations.queries import (
     query_asterisk,
     query_demo_asterisk,
 )
+from asterisk_node_manager.live_operations import registry
 from asterisk_node_manager.live_operations.simpleusb import SimpleUSBOperations
 from asterisk_node_manager.live_operations.tasks import LiveTaskQueue, TaskRequest
 from asterisk_node_manager.live_operations.usbradio import USBRadioOperations
@@ -188,12 +189,38 @@ def test_demo_device_listing_matches_channel_driver_format():
                             None, None, None)
     usbradio = TaskRequest("b" * 32, "demo", "usbradio", "list_devices", None,
                            None, None, None)
+    inventory = TaskRequest("c" * 32, "demo", "simpleusb", "discover_inventory", None,
+                            None, None, None)
 
     assert tasks._mock(simpleusb)["output"] == (
         "Device [1000] is assigned to device=hw:2,0 card=2\n"
         "Device [1001] is assigned to device=unassigned card=-1"
     )
     assert tasks._mock(usbradio)["output"] == "Device [1002] is assigned to device=hw:3,0 card=3"
+    assert tasks._mock(inventory)["complete"] is True
+
+
+def test_inventory_keeps_devices_when_an_individual_settings_read_fails(monkeypatch):
+    class FlakyDriver:
+        def __init__(self, _cli):
+            pass
+
+        def list_devices(self):
+            return ("Device [1000] is assigned to device=hw:2,0 card=2\n"
+                    "Device [1001] is assigned to device=hw:3,0 card=3")
+
+        def read_settings(self, context):
+            if context.node_number == 1001:
+                raise OperationError("device disappeared")
+            return "Device String is hw:2,0\nDevice Serial is SN-1000"
+
+    monkeypatch.setattr(registry, "AsteriskSocket", lambda _path: object())
+    monkeypatch.setitem(registry.DRIVERS, "simpleusb", FlakyDriver)
+
+    result = registry.execute_operation(Path("unused"), "simpleusb", "discover_inventory")
+
+    assert result == {"devices": [{"node": 1000, "devstr": "hw:2,0", "serial": "SN-1000"}],
+                      "complete": False}
 
 
 def test_transmitting_usbradio_settings_require_explicit_confirmation():

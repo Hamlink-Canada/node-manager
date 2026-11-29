@@ -27,11 +27,13 @@ def initialize_demo(database) -> None:
 
             db.add_all([
                 Node(node_number=1000, name="Demo Node North", duplex=0,
-                     rxchannel="SimpleUSB/1000", simpleusb_settings=SimpleUSBSettings()),
+                     rxchannel="SimpleUSB/1000", simpleusb_settings=SimpleUSBSettings(
+                         devstr="hw:2,0", serial="DEMO-SIMPLEUSB-1000")),
                 Node(node_number=1001, name="Demo Node South", duplex=0,
                      rxchannel="SimpleUSB/1001", simpleusb_settings=SimpleUSBSettings()),
                 Node(node_number=1002, name="Demo Node Radio", duplex=0,
-                     rxchannel="Radio/1002", usbradio_settings=USBRadioSettings()),
+                     rxchannel="Radio/1002", usbradio_settings=USBRadioSettings(
+                         devstr="hw:3,0", serial="DEMO-USBRADIO-1002")),
                 CustomValue(file_name="extensions.conf", section="demo", key="exten",
                             value="s,1,Answer()", secret=False),
                 Change(actor=DEMO_USERNAME, summary="Loaded demonstration data", revision=1,

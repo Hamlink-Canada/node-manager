@@ -7,9 +7,11 @@ import re
 import json
 import difflib
 import logging
+import secrets
 import socket
 import tempfile
 import threading
+import time
 import hashlib
 import sqlite3
 import signal
@@ -63,6 +65,123 @@ from .configuration import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
+                                inventory: dict | None) -> None:
+    """Validate a selected physical radio and atomically move or swap it."""
+    channel = values.get("rxchannel", "")
+    driver = ("simpleusb" if channel.startswith("SimpleUSB/") else
+              "usbradio" if channel.startswith("Radio/") else None)
+    if driver is None:
+        return
+    prefix = "simpleusb_" if driver == "simpleusb" else "usbradio_"
+    settings_attr = "simpleusb_settings" if driver == "simpleusb" else "usbradio_settings"
+    desired_id = values.get(prefix + "devstr", "").strip()
+    desired_serial = values.get(prefix + "serial", "").strip()
+    if not desired_id and not desired_serial:
+        return
+    if (len(desired_id) > 200 or len(desired_serial) > 200 or
+            any(char in desired_id + desired_serial for char in "\r\n\0")):
+        abort(400, "The selected radio identity is invalid.")
+    current_settings = getattr(node, settings_attr)
+    current_prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
+    same_assignment = bool(current_settings and
+                           (current_settings.devstr or "").strip() == desired_id and
+                           (current_settings.serial or "").strip() == desired_serial)
+    if same_assignment and (node.rxchannel or "").startswith(current_prefix):
+        return
+    inventory_devices = inventory.get("devices", []) if inventory else []
+    inventory_complete = bool(inventory and inventory.get("complete") is True)
+    inventory_match = next((item for item in inventory_devices
+                            if item.get("devstr") == desired_id and
+                            (not item.get("serial") or item.get("serial") == desired_serial)), None)
+    if inventory_match is None:
+        abort(409, "The selected radio is not in a recent driver inventory. Refresh the device list and try again.")
+    candidates = db.scalars(select(Node).where(Node.id != node.id)).all()
+    active_candidates = []
+    for other in candidates:
+        other_settings = getattr(other, settings_attr)
+        other_channel = other.rxchannel or ""
+        if (other_settings and other_channel.startswith("SimpleUSB/" if driver == "simpleusb" else "Radio/")
+                and (other_settings.serial or other_settings.devstr)):
+            active_candidates.append((other, other_settings))
+    inventory_serials = [item.get("serial", "") for item in inventory_devices
+                         if isinstance(item.get("serial", ""), str)]
+    use_serial = bool(inventory_complete and desired_serial and
+                       inventory_serials.count(desired_serial) == 1)
+    owners = [other for other, other_settings in active_candidates
+              if ((desired_id and other_settings.devstr == desired_id) or
+                  (use_serial and other_settings.serial == desired_serial))]
+    if not owners:
+        return
+    if len(owners) > 1:
+        abort(409, "This radio identity is already assigned more than once. Resolve the existing conflict first.")
+    owner = owners[0]
+    action = form.get("usb_assignment_action", "")
+    try:
+        confirmed_owner = int(form.get("usb_assignment_owner", ""))
+    except (TypeError, ValueError):
+        confirmed_owner = None
+    if confirmed_owner != owner.node_number:
+        abort(409, "The radio assignment changed while this form was open. Refresh the device list and confirm the new owner.")
+    if action not in {"move", "swap"}:
+        abort(409, f"This radio is assigned to Node {owner.node_number}. Choose Move or Swap to continue.")
+    owner_settings = getattr(owner, settings_attr)
+    old_id = current_settings.devstr if current_settings else ""
+    old_serial = current_settings.serial if current_settings else ""
+    has_active_same_driver_assignment = bool(
+        current_settings and (node.rxchannel or "").startswith(current_prefix) and
+        (old_id or old_serial)
+    )
+    if action == "swap" and not has_active_same_driver_assignment:
+        abort(409, "Swap requires this node to have an active assignment for the same driver. Choose Move instead.")
+    source_serial_is_unique = bool(
+        inventory_complete and old_serial and inventory_serials.count(old_serial) == 1
+    )
+    if action == "swap" and (old_id or source_serial_is_unique) and any(
+            other.id not in {node.id, owner.id} and
+            (other.rxchannel or "").startswith(current_prefix) and
+            getattr(other, settings_attr) and
+            ((old_id and getattr(other, settings_attr).devstr == old_id) or
+             (source_serial_is_unique and getattr(other, settings_attr).serial == old_serial))
+            for other in candidates):
+        abort(409, "This node's current device is already assigned elsewhere. Resolve that conflict before swapping.")
+    if action == "move":
+        owner_settings.devstr = ""
+        owner_settings.serial = ""
+    else:
+        owner_settings.devstr = old_id or ""
+        owner_settings.serial = old_serial or ""
+
+
+def _usb_assignment_conflicts(db, node: Node, driver: str) -> list[int]:
+    settings_attr = "simpleusb_settings" if driver == "simpleusb" else "usbradio_settings"
+    prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
+    own = getattr(node, settings_attr)
+    if own is None or not (own.devstr or own.serial) or not (node.rxchannel or "").startswith(prefix):
+        return []
+    active = []
+    for other in db.scalars(select(Node)).all():
+        if (other.id == node.id or not (other.rxchannel or "").startswith(prefix)):
+            continue
+        settings = getattr(other, settings_attr)
+        if settings and (settings.devstr or settings.serial):
+            active.append((other, settings))
+    return [other.node_number for other, settings in active
+            if own.devstr and settings.devstr == own.devstr]
+
+
+def _active_usb_assignments(db, driver: str) -> list[dict[str, str | int]]:
+    settings_attr = "simpleusb_settings" if driver == "simpleusb" else "usbradio_settings"
+    prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
+    assignments = []
+    for node in db.scalars(select(Node)).all():
+        settings = getattr(node, settings_attr)
+        if settings and (node.rxchannel or "").startswith(prefix) and (settings.devstr or settings.serial):
+            assignments.append({"node_number": node.node_number, "devstr": settings.devstr or "",
+                                "serial": settings.serial or ""})
+    return assignments
 
 
 def _handle_shutdown(signum, _frame):
@@ -128,6 +247,55 @@ def create_app(settings: Settings | None = None) -> Flask:
         settings.asterisk_socket, demo_mode=settings.demo_mode,
         binding_validator=validate_live_task_binding,
     )
+    inventory_snapshots: dict[str, dict] = {}
+    inventory_task_tokens: dict[str, str | None] = {}
+    inventory_lock = threading.Lock()
+
+    def usb_inventory_snapshot(form, driver: str, actor: str):
+        token = form.get("usb_inventory_token", "")
+        with inventory_lock:
+            snapshot = inventory_snapshots.get(token)
+            if (not snapshot or snapshot["actor"] != actor or snapshot["driver"] != driver or
+                    time.monotonic() - snapshot["created"] > 120):
+                inventory_snapshots.pop(token, None)
+                return None
+            return {"devices": snapshot["devices"], "complete": snapshot["complete"]}
+
+    def issue_usb_inventory_token(task: dict, actor: str, completed_at: float | None) -> str:
+        with inventory_lock:
+            cutoff = time.monotonic() - 120
+            expired = [key for key, snapshot in inventory_snapshots.items()
+                       if snapshot["created"] < cutoff]
+            for key in expired:
+                inventory_snapshots.pop(key, None)
+                for task_id, token_value in inventory_task_tokens.items():
+                    if token_value == key:
+                        inventory_task_tokens[task_id] = None
+            task_id = task["task_id"]
+            if task_id in inventory_task_tokens:
+                token_value = inventory_task_tokens[task_id]
+                snapshot = inventory_snapshots.get(token_value or "")
+                if snapshot and snapshot["actor"] == actor and snapshot["driver"] == task["driver"]:
+                    return token_value or ""
+                inventory_task_tokens[task_id] = None
+                return ""
+            if completed_at is None or time.monotonic() - completed_at > 120:
+                inventory_task_tokens[task_id] = None
+                while len(inventory_task_tokens) > 500:
+                    inventory_task_tokens.pop(next(iter(inventory_task_tokens)))
+                return ""
+            token = secrets.token_urlsafe(24)
+            inventory_task_tokens[task_id] = token
+            inventory_snapshots[token] = {
+                "actor": actor,
+                "driver": task["driver"],
+                "devices": task.get("result", {}).get("devices", []),
+                "complete": task.get("result", {}).get("complete") is True,
+                "created": completed_at,
+            }
+            while len(inventory_task_tokens) > 500:
+                inventory_task_tokens.pop(next(iter(inventory_task_tokens)))
+            return token
 
     @app.before_request
     def protect_mutations_and_serialize_writes():
@@ -411,12 +579,22 @@ def create_app(settings: Settings | None = None) -> Flask:
     @app.route("/nodes/setup", methods=["GET", "POST"])
     @write_required
     def node_setup():
+        with sessions() as db:
+            current_usb_assignments = {
+                "simpleusb": _active_usb_assignments(db, "simpleusb"),
+                "usbradio": _active_usb_assignments(db, "usbradio"),
+            }
         values = {
             "node_number": request.form.get("node_number", ""),
             "name": request.form.get("name", ""),
             "callsign": request.form.get("callsign", "").strip().upper(),
             "profile": request.form.get("profile", "simplex_hotspot"),
             "interface": request.form.get("interface", "SimpleUSB"),
+            "usb_devstr": request.form.get("usb_devstr", "").strip(),
+            "usb_serial": request.form.get("usb_serial", "").strip(),
+            "usb_assignment_action": request.form.get("usb_assignment_action", ""),
+            "usb_assignment_owner": request.form.get("usb_assignment_owner", ""),
+            "usb_inventory_token": request.form.get("usb_inventory_token", ""),
         }
         errors = {}
         if request.method == "POST":
@@ -459,10 +637,18 @@ def create_app(settings: Settings | None = None) -> Flask:
                         "idrecording": f"|i{values['callsign']}",
                     }, _stored_defaults(db, "rpt.conf"))
                     db.add(node)
+                    if values["profile"] != "hub_no_radio" and values["interface"] in {"SimpleUSB", "Radio"}:
+                        selected_driver = "simpleusb" if values["interface"] == "SimpleUSB" else "usbradio"
+                        _apply_usb_assignment_change(db, node, {
+                            "rxchannel": channel,
+                            f"{selected_driver}_devstr": values["usb_devstr"],
+                            f"{selected_driver}_serial": values["usb_serial"],
+                        }, request.form,
+                            usb_inventory_snapshot(request.form, selected_driver, current_user() or ""))
                     if values["interface"] == "SimpleUSB" and values["profile"] != "hub_no_radio":
-                        db.add(SimpleUSBSettings(node=node))
+                        db.add(SimpleUSBSettings(node=node, devstr=values["usb_devstr"], serial=values["usb_serial"]))
                     if values["interface"] == "Radio" and values["profile"] != "hub_no_radio":
-                        db.add(USBRadioSettings(node=node))
+                        db.add(USBRadioSettings(node=node, devstr=values["usb_devstr"], serial=values["usb_serial"]))
                     _record_change(db, current_user() or "", f"Set up node {node_number}", {
                         "record": "node_setup",
                         "node_number": node_number,
@@ -473,6 +659,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                 _regenerate_or_503(settings)
                 return redirect(url_for("index"))
         return render_template("node-setup.html", values=values, errors=errors,
+                               usb_assignments=current_usb_assignments,
                                initial_step=1 if set(errors) & {"profile", "interface"} else 0)
 
     @app.post("/nodes")
@@ -545,18 +732,37 @@ def create_app(settings: Settings | None = None) -> Flask:
                 CustomValue.file_name == "usbradio.conf",
                 CustomValue.section == str(node_number))).all()
             existing.update({f"usbradio_{value.key}": value.value for value in custom_usbradio_values})
+            assignment_conflicts = {
+                "simpleusb": _usb_assignment_conflicts(db, node, "simpleusb"),
+                "usbradio": _usb_assignment_conflicts(db, node, "usbradio"),
+            }
+            active_assignments = {
+                "simpleusb": _active_usb_assignments(db, "simpleusb"),
+                "usbradio": _active_usb_assignments(db, "usbradio"),
+            }
         if request.method == "GET":
             groups = node_field_groups(node_number, existing, request_locale(),
                                        include_other_interfaces=True, defaults=field_defaults)
+            selected_usb_driver = ("simpleusb" if existing.get("rxchannel", "").startswith("SimpleUSB/") else
+                                   "usbradio" if existing.get("rxchannel", "").startswith("Radio/") else "")
             return render_template("node-configuration.html", node_id=node_id,
                                    node_number=node_number, node_name=name,
                                    groups=[group for group in groups if not group["advanced"]],
                                    advanced_groups=[group for group in groups if group["advanced"]],
-                                   advanced_view=False, can_write=current_user() in writers(), errors={})
+                                   advanced_view=False, can_write=current_user() in writers(), errors={},
+                                   usb_driver=selected_usb_driver,
+                                   usb_inventory_token="",
+                                   usb_devstr=existing.get(f"{selected_usb_driver}_devstr", "") if selected_usb_driver else "",
+                                   usb_serial=existing.get(f"{selected_usb_driver}_serial", "") if selected_usb_driver else "",
+                                   usb_conflicts=assignment_conflicts.get(selected_usb_driver, []),
+                                   usb_assignments=active_assignments.get(selected_usb_driver, []))
         if current_user() not in writers():
             abort(403)
         values, errors = validate_node_settings(request.form, node_number, existing)
         if errors:
+            error_usb_driver = ("simpleusb" if request.form.get("rxchannel", "").startswith("SimpleUSB/") else
+                                "usbradio" if request.form.get("rxchannel", "").startswith("Radio/") else "")
+            error_usb_prefix = "simpleusb_" if error_usb_driver == "simpleusb" else "usbradio_"
             groups = node_field_groups(node_number, request.form, request_locale(),
                                        include_other_interfaces=True, defaults=field_defaults)
             return render_template("node-configuration.html", node_id=node_id,
@@ -564,11 +770,23 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    groups=[group for group in groups if not group["advanced"]],
                                    advanced_groups=[group for group in groups if group["advanced"]],
                                    advanced_view=request.form.get("advanced_view") == "yes",
-                                   can_write=True, errors=errors), 400
+                                   can_write=True, errors=errors,
+                                   usb_driver=error_usb_driver,
+                                   usb_inventory_token=request.form.get("usb_inventory_token", ""),
+                                   usb_assignment_action=request.form.get("usb_assignment_action", ""),
+                                   usb_assignment_owner=request.form.get("usb_assignment_owner", ""),
+                                   usb_devstr=request.form.get(error_usb_prefix + "devstr", existing.get(error_usb_prefix + "devstr", "")),
+                                   usb_serial=request.form.get(error_usb_prefix + "serial", existing.get(error_usb_prefix + "serial", "")),
+                                   usb_conflicts=assignment_conflicts.get(error_usb_driver, []),
+                                   usb_assignments=active_assignments.get(error_usb_driver, [])), 400
         with sessions.begin() as db:
             node = db.get(Node, node_id)
             if node is None:
                 abort(404)
+            config_driver = ("simpleusb" if values["rxchannel"].startswith("SimpleUSB/") else
+                             "usbradio" if values["rxchannel"].startswith("Radio/") else "")
+            inventory = usb_inventory_snapshot(request.form, config_driver, current_user() or "") if config_driver else None
+            _apply_usb_assignment_change(db, node, values, request.form, inventory)
             apply_node_config_values(node, {key: value for key, value in values.items()
                                             if key in NODE_CONFIG_FIELDS},
                                      _stored_defaults(db, "rpt.conf"))
@@ -900,7 +1118,7 @@ def create_app(settings: Settings | None = None) -> Flask:
     @write_required
     def live_operation_catalog():
         return {"drivers": operation_names(),
-                "operations": ["list_devices", "read_settings", "set_value", "reload_driver"],
+                "operations": ["list_devices", "discover_device", "discover_inventory", "read_settings", "read_signal", "set_value", "reload_driver"],
                 "transmit_confirmation_required": {"usbradio": ["txvoice", "txtone"]}}
 
     @app.post("/api/live-operations")
@@ -917,7 +1135,8 @@ def create_app(settings: Settings | None = None) -> Flask:
             payload = None
         if not isinstance(payload, dict):
             return jsonify(error="A JSON object is required."), 400
-        allowed = {"driver", "operation", "node_number", "setting", "value", "confirm_transmit"}
+        allowed = {"driver", "operation", "node_number", "setting", "value", "confirm_transmit",
+                   "expected_devstr", "expected_serial"}
         if set(payload) - allowed:
             return jsonify(error="Unknown request fields are not allowed."), 400
         driver = payload.get("driver")
@@ -925,15 +1144,19 @@ def create_app(settings: Settings | None = None) -> Flask:
         if not isinstance(driver, str) or driver not in {"simpleusb", "usbradio"}:
             return jsonify(error="driver must be 'simpleusb' or 'usbradio'."), 400
         if not isinstance(operation, str) or operation not in {
-                "list_devices", "read_settings", "set_value", "reload_driver"}:
-            return jsonify(error="operation must be list_devices, read_settings, set_value, or reload_driver."), 400
+                "list_devices", "discover_device", "discover_inventory", "read_settings", "read_signal", "set_value", "reload_driver"}:
+            return jsonify(error="operation must be list_devices, discover_device, discover_inventory, read_settings, read_signal, set_value, or reload_driver."), 400
         node_number = payload.get("node_number")
         device = None
         if node_number is not None and (isinstance(node_number, bool)
                                         or not isinstance(node_number, int)
                                         or not 1000 <= node_number <= 2**63 - 1):
             return jsonify(error="node_number must be an integer from 1000 to 2^63 - 1."), 400
-        if operation not in {"list_devices", "reload_driver"}:
+        if operation == "discover_device":
+            if node_number is None:
+                return jsonify(error="node_number must be an integer from 1000 to 2^63 - 1."), 400
+            device = str(node_number)
+        elif operation not in {"list_devices", "discover_inventory", "reload_driver"}:
             if node_number is None:
                 return jsonify(error="node_number must be an integer from 1000 to 2^63 - 1."), 400
             with sessions() as db:
@@ -948,6 +1171,13 @@ def create_app(settings: Settings | None = None) -> Flask:
         if operation == "set_value":
             if not isinstance(payload.get("setting"), str) or "value" not in payload:
                 return jsonify(error="set_value requires setting and value."), 400
+            expected_devstr = payload.get("expected_devstr")
+            expected_serial = payload.get("expected_serial")
+            if (not isinstance(expected_devstr, str) or not expected_devstr or
+                    not isinstance(expected_serial, str) or
+                    len(expected_devstr) > 200 or len(expected_serial) > 200 or
+                    any(char in expected_devstr + expected_serial for char in "\r\n\0")):
+                return jsonify(error="set_value requires the device identity from a current settings read."), 400
             confirm_transmit = payload.get("confirm_transmit", False)
             if not isinstance(confirm_transmit, bool):
                 return jsonify(error="confirm_transmit must be a boolean."), 400
@@ -955,12 +1185,14 @@ def create_app(settings: Settings | None = None) -> Flask:
                     and confirm_transmit is not True:
                 return jsonify(error=("confirm_transmit must be true because this USBRadio "
                                       "operation keys the transmitter.")), 400
-        elif payload.get("confirm_transmit", False) is not False:
-            return jsonify(error="confirm_transmit is only accepted for set_value."), 400
+        elif (payload.get("confirm_transmit", False) is not False or
+              "expected_devstr" in payload or "expected_serial" in payload):
+            return jsonify(error="confirm_transmit and expected identity are only accepted for set_value."), 400
         try:
             task = live_tasks.submit(current_user() or "", driver, operation, node_number,
                                      device, payload.get("setting"), payload.get("value"),
-                                     payload.get("confirm_transmit", False))
+                                     payload.get("confirm_transmit", False),
+                                     payload.get("expected_devstr"), payload.get("expected_serial"))
         except queue.Full as exc:
             return jsonify(error=str(exc)), 503, {"Retry-After": "2"}
         return jsonify(task), 202
@@ -973,6 +1205,9 @@ def create_app(settings: Settings | None = None) -> Flask:
         task = live_tasks.get(task_id, current_user() or "")
         if task is None:
             return jsonify(error="Task was not found."), 404
+        if task.get("status") == "succeeded" and task.get("operation") == "discover_inventory":
+            task["inventory_token"] = issue_usb_inventory_token(
+                task, current_user() or "", live_tasks.completion_time(task_id, current_user() or ""))
         return jsonify(task)
 
     return app

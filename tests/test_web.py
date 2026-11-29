@@ -16,7 +16,7 @@ from asterisk_node_manager.migrate import upgrade_database
 from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, CustomValue, Network,
                                           Node, PeerMapping, Setting, SimpleUSBSettings,
                                           USBRadioSettings)
-from asterisk_node_manager.web import _demo_diagnostic, create_app
+from asterisk_node_manager.web import _apply_usb_assignment_change, _demo_diagnostic, create_app
 
 
 def _dispose(sessions, database):
@@ -40,6 +40,80 @@ def _network_profile(key, name, **overrides):
 def test_demo_diagnostics_use_registered_rpt_localnodes_command():
     assert "Node 1000" in _demo_diagnostic("rpt localnodes")
     assert "No demonstration output" in _demo_diagnostic("rpt show nodes")
+
+
+def test_unchanged_usb_assignment_with_missing_serial_does_not_need_inventory():
+    from types import SimpleNamespace
+
+    node = SimpleNamespace(
+        rxchannel="SimpleUSB/1000",
+        simpleusb_settings=SimpleNamespace(devstr="hw:2,0", serial=None),
+    )
+
+    _apply_usb_assignment_change(None, node, {
+        "rxchannel": "SimpleUSB/1000",
+        "simpleusb_devstr": "hw:2,0",
+        "simpleusb_serial": "",
+    }, {}, None)
+
+
+def test_incomplete_usb_inventory_does_not_use_serial_to_find_assignment_owner():
+    from types import SimpleNamespace
+
+    current = SimpleNamespace(
+        id=1, node_number=1000, rxchannel="SimpleUSB/1000",
+        simpleusb_settings=SimpleNamespace(devstr="hw:3,0", serial="SN-DUPLICATE"),
+    )
+    existing = SimpleNamespace(
+        id=2, node_number=1001, rxchannel="SimpleUSB/1001",
+        simpleusb_settings=SimpleNamespace(devstr="hw:3,0", serial="SN-DUPLICATE"),
+    )
+
+    class FakeDB:
+        def scalars(self, _query):
+            return SimpleNamespace(all=lambda: [existing])
+
+    _apply_usb_assignment_change(FakeDB(), current, {
+        "rxchannel": "SimpleUSB/1000",
+        "simpleusb_devstr": "hw:2,0",
+        "simpleusb_serial": "SN-DUPLICATE",
+    }, {}, {"devices": [{"devstr": "hw:2,0", "serial": "SN-DUPLICATE"}],
+           "complete": False})
+
+
+def test_swap_rejects_a_source_serial_already_assigned_under_another_device_id():
+    from types import SimpleNamespace
+    from werkzeug.exceptions import Conflict
+
+    current = SimpleNamespace(
+        id=1, node_number=1000, rxchannel="SimpleUSB/1000",
+        simpleusb_settings=SimpleNamespace(devstr="hw:old,0", serial="SN-OLD"),
+    )
+    owner = SimpleNamespace(
+        id=2, node_number=1001, rxchannel="SimpleUSB/1001",
+        simpleusb_settings=SimpleNamespace(devstr="hw:new,0", serial="SN-NEW"),
+    )
+    duplicate_source = SimpleNamespace(
+        id=3, node_number=1002, rxchannel="SimpleUSB/1002",
+        simpleusb_settings=SimpleNamespace(devstr="hw:other,0", serial="SN-OLD"),
+    )
+
+    class FakeDB:
+        def scalars(self, _query):
+            return SimpleNamespace(all=lambda: [owner, duplicate_source])
+
+    with pytest.raises(Conflict, match="current device is already assigned elsewhere"):
+        _apply_usb_assignment_change(FakeDB(), current, {
+            "rxchannel": "SimpleUSB/1000",
+            "simpleusb_devstr": "hw:new,0",
+            "simpleusb_serial": "SN-NEW",
+        }, {"usb_assignment_action": "swap", "usb_assignment_owner": "1001"}, {
+            "devices": [
+                {"devstr": "hw:new,0", "serial": "SN-NEW"},
+                {"devstr": "hw:old,0", "serial": "SN-OLD"},
+            ],
+            "complete": True,
+        })
 
 
 def test_live_operation_rejects_json_integer_conversion_limit_as_bad_request(tmp_path):

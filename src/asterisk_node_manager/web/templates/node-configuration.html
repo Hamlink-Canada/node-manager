@@ -8,6 +8,46 @@
 {% if errors %}<div class="alert alert-danger" role="alert">Some fields need attention. Correct the highlighted values and save again.</div>{% endif %}
 <form method="post" action="{{ url_for('node_configuration', node_id=node_id) }}">
   <input type="hidden" name="advanced_view" value="yes">
+  {% if usb_driver %}
+  <input type="hidden" id="usb-devstr" name="{{ 'simpleusb_devstr' if usb_driver == 'simpleusb' else 'usbradio_devstr' }}" value="{{ usb_devstr }}">
+  <input type="hidden" id="usb-serial" name="{{ 'simpleusb_serial' if usb_driver == 'simpleusb' else 'usbradio_serial' }}" value="{{ usb_serial }}">
+  <input type="hidden" id="usb-inventory" name="usb_inventory_token" value="{{ usb_inventory_token|default('') }}">
+  <input type="hidden" name="usb_assignment_action" id="usb-assignment-action" value="{{ usb_assignment_action|default('') }}">
+  <input type="hidden" name="usb_assignment_owner" id="usb-assignment-owner" value="{{ usb_assignment_owner|default('') }}">
+  <section class="card shadow-sm mb-4" id="usb-device-panel" data-driver="{{ usb_driver }}" data-node-number="{{ node_number }}" data-current-devstr="{{ usb_devstr }}" data-current-serial="{{ usb_serial }}" data-assignments="{{ usb_assignments|tojson|forceescape }}" data-can-write="{{ 'true' if can_write else 'false' }}">
+    <div class="card-header bg-white py-3"><h2 class="h5 mb-0">USB radio device and live tuning</h2></div>
+    <div class="card-body">
+      {% if usb_conflicts %}<div class="alert alert-warning" role="alert">This radio assignment is also active on Node{% if usb_conflicts|length > 1 %}s{% endif %} {{ usb_conflicts|join(', ') }}. Existing assignments are left in place until an administrator resolves them.</div>{% endif %}
+      <div class="row g-3 align-items-end">
+        <div class="col-md-8"><label class="form-label" for="usb-device-select">Discovered {{ 'SimpleUSB' if usb_driver == 'simpleusb' else 'USBRadio' }} device</label>
+          <select class="form-select" id="usb-device-select" {% if not can_write %}disabled{% endif %}><option value="">Loading devices…</option></select>
+          <div class="form-text" id="usb-device-status">Devices are read from the loaded Asterisk channel driver.</div>
+        </div>
+        <div class="col-md-4"><button class="btn btn-outline-secondary" id="usb-device-refresh" type="button" {% if not can_write %}disabled{% endif %}>Refresh devices</button></div>
+      </div>
+      <div class="row g-3 mt-1" id="usb-assignment-choice" hidden>
+        <div class="col-md-8"><p class="mb-2" id="usb-assignment-message"></p>
+          <label class="form-label" for="usb-assignment-mode">Assignment</label>
+          <select class="form-select" id="usb-assignment-mode"><option value="">Choose how to assign it</option><option value="move">Move it here; leave the source node unassigned</option><option value="swap">Swap devices with the source node</option></select>
+        </div>
+      </div>
+      <hr class="my-4">
+      <h3 class="h6">Live tuning</h3>
+      <p class="small text-body-secondary">Read current values before editing. Apply changes live; save node configuration separately to keep successful values.</p>
+      <div class="row g-3" id="usb-tuning-controls">
+        {% if usb_driver == 'simpleusb' %}{% set tuning = [('rx','Receive level'),('txa','Transmit A level'),('txb','Transmit B level')] %}
+        {% else %}{% set tuning = [('rxsquelch','Squelch'),('txvoice','Transmit voice'),('txtone','Transmit tone'),('auxvoice','Auxiliary voice'),('txslimsp','Transmit limiter setpoint')] %}{% endif %}
+        {% for key, label in tuning %}<div class="col-md-6"><label class="form-label" for="tune-{{ key }}">{{ label }} <output id="tune-value-{{ key }}"></output></label>
+          <input class="form-range" type="range" min="{{ 5000 if key == 'txslimsp' else 0 }}" max="{{ 13000 if key == 'txslimsp' else 999 }}" step="1" id="tune-{{ key }}" data-setting="{{ key }}" disabled>
+          <div class="small text-body-secondary" id="tune-result-{{ key }}"></div></div>{% endfor %}
+      </div>
+      <div class="d-flex flex-wrap gap-2 mt-3"><button class="btn btn-outline-primary" id="usb-read-settings" type="button" {% if not can_write %}disabled{% endif %}>Read current settings</button><button class="btn btn-primary" id="usb-apply-tuning" type="button" disabled>Apply live changes</button><button class="btn btn-outline-secondary" id="usb-cancel-tuning" type="button" disabled>Cancel unsent edits</button>
+        <button class="btn btn-outline-danger" id="usb-reload-driver" type="button" {% if not can_write %}disabled{% endif %}>Reload channel driver…</button></div>
+      <div class="small text-body-secondary mt-2" id="usb-tuning-status"></div>
+      {% if usb_driver == 'usbradio' %}<div class="small text-body-secondary" id="usb-signal-status">Signal feedback is available after reading current settings.</div>{% endif %}
+    </div>
+  </section>
+  {% endif %}
   {% for group in groups %}
   <section class="card shadow-sm mb-4{% if group.interface and not group.active %} d-none{% endif %}" {% if group.interface %}data-interface-panel="{{ group.interface }}"{% if not group.active %} hidden{% endif %}{% endif %}>
     <div class="card-header bg-white py-3"><h2 class="h5 mb-0">{{ group.title }}</h2></div>
@@ -77,6 +117,284 @@
 
 {% block scripts %}
 <script>
+(() => {
+  const panel = document.getElementById('usb-device-panel');
+  if (!panel) return;
+  const driver = panel.dataset.driver;
+  const api = {{ url_for('submit_live_operation')|tojson }};
+  const nodeNumber = Number(panel.dataset.nodeNumber);
+  const deviceSelect = document.getElementById('usb-device-select');
+  const inventoryField = document.getElementById('usb-inventory');
+  const status = document.getElementById('usb-device-status');
+  const devstrField = document.getElementById('usb-devstr');
+  const serialField = document.getElementById('usb-serial');
+  const mode = document.getElementById('usb-assignment-mode');
+  const assignRow = document.getElementById('usb-assignment-choice');
+  const settingsButton = document.getElementById('usb-read-settings');
+  const applyButton = document.getElementById('usb-apply-tuning');
+  const cancelButton = document.getElementById('usb-cancel-tuning');
+  const reloadButton = document.getElementById('usb-reload-driver');
+  const tuningStatus = document.getElementById('usb-tuning-status');
+  const canWrite = panel.dataset.canWrite === 'true';
+  let devices = [];
+  let initialValues = {};
+  let runtimeIdentity = null;
+  let applying = false;
+  let discoveryGeneration = 0;
+  let settingsGeneration = 0;
+  let deviceChangedByUser = false;
+  let inventoryComplete = false;
+  const assignments = JSON.parse(panel.dataset.assignments || '[]');
+
+  async function waitTask(task) {
+    while (task.status === 'queued' || task.status === 'running') {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      const response = await fetch(`${api}/${task.task_id}`, { headers: { Accept: 'application/json' } });
+      task = await response.json();
+      if (!response.ok) throw new Error(task.error || 'Live operation polling failed.');
+    }
+    if (task.status !== 'succeeded') throw new Error(task.error || `Operation ${task.status}.`);
+    return task;
+  }
+  async function run(operation, extra = {}) {
+    const response = await fetch(api, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ driver, operation, node_number: nodeNumber, ...extra }) });
+    const task = await response.json();
+    if (!response.ok) throw new Error(task.error || 'Could not queue the live operation.');
+    const completed = await waitTask(task);
+    return { ...(completed.result || {}), inventory_token: completed.inventory_token || '' };
+  }
+  async function listDevices() {
+    const generation = ++discoveryGeneration;
+    devices = [];
+    inventoryComplete = false;
+    inventoryField.value = '';
+    deviceSelect.disabled = true;
+    status.textContent = 'Reading devices from Asterisk…';
+    try {
+      const result = await run('discover_inventory');
+      if (generation !== discoveryGeneration) return;
+      devices = Array.isArray(result.devices) ? result.devices : [];
+      inventoryComplete = result.complete === true;
+      inventoryField.value = result.inventory_token;
+      deviceSelect.replaceChildren(new Option('Unassigned', ''));
+      const serialCounts = new Map();
+      devices.forEach((device) => { if (device.serial) serialCounts.set(device.serial, (serialCounts.get(device.serial) || 0) + 1); });
+      devices.forEach((device) => {
+        const identity = inventoryComplete && device.serial && serialCounts.get(device.serial) === 1 ? device.serial : device.devstr;
+        device.identity = identity;
+        const label = `Node ${device.node} · ${device.devstr}${device.serial ? ` · S/N ${device.serial}` : ''}`;
+        const option = new Option(label, String(device.node));
+        if (device.devstr === devstrField.value &&
+            (device.serial === serialField.value || !device.serial)) option.selected = true;
+        deviceSelect.add(option);
+      });
+      const stableMatches = devices.filter((device) => panel.dataset.currentSerial &&
+        device.serial === panel.dataset.currentSerial);
+      const refreshedBySerial = inventoryComplete && stableMatches.length === 1 && stableMatches[0].devstr !== panel.dataset.currentDevstr;
+      if (refreshedBySerial) {
+        const refreshed = stableMatches[0];
+        deviceSelect.value = String(refreshed.node);
+        devstrField.value = refreshed.devstr;
+        serialField.value = refreshed.serial;
+        status.textContent = `Device identifier changed for the uniquely matching serial ${refreshed.serial}. Save configuration to synchronize the new identifier.`;
+      }
+      const savedPresent = devices.some((device) => device.devstr === panel.dataset.currentDevstr &&
+        (device.serial === panel.dataset.currentSerial || !device.serial));
+      if ((panel.dataset.currentDevstr || panel.dataset.currentSerial) && !savedPresent && !refreshedBySerial) {
+        const unavailable = new Option(`Saved assignment unavailable · ${panel.dataset.currentDevstr || panel.dataset.currentSerial}`, '__saved_unavailable__');
+        unavailable.selected = true; deviceSelect.add(unavailable, 1);
+      }
+      deviceSelect.disabled = !canWrite;
+      if (!refreshedBySerial) status.textContent = devices.length ? `${devices.length} assigned device(s) found. Missing assignments remain saved until you change them.` : 'No assigned driver devices found; saved assignment is preserved.';
+      updateSelection();
+    } catch (error) {
+      if (generation !== discoveryGeneration) return;
+      deviceSelect.replaceChildren(new Option('Discovery unavailable', ''));
+      deviceSelect.disabled = true;
+      status.textContent = `${error.message} Existing configuration is preserved.`;
+    }
+  }
+  function updateSelection() {
+    const selected = devices.find((item) => String(item.node) === deviceSelect.value);
+    if (!selected) {
+      assignRow.hidden = true;
+      if (deviceChangedByUser) {
+        devstrField.value = ''; serialField.value = '';
+        document.getElementById('usb-assignment-owner').value = '';
+        document.getElementById('usb-assignment-action').value = '';
+        mode.value = '';
+      }
+      return;
+    }
+    devstrField.value = selected.devstr;
+    serialField.value = selected.serial || (selected.devstr === panel.dataset.currentDevstr ? panel.dataset.currentSerial : '');
+    const inventorySerialMatches = selected.serial ? devices.filter((item) => item.serial === selected.serial) : [];
+    const serialOwners = inventoryComplete && inventorySerialMatches.length === 1 ? assignments.filter((item) => item.serial === selected.serial) : [];
+    const ownerRow = serialOwners.length === 1 ? serialOwners[0] : assignments.find((item) => item.devstr === selected.devstr);
+    const owner = ownerRow ? Number(ownerRow.node_number) : selected.node;
+    const ownerNode = Number({{ node_number }});
+    if (owner !== ownerNode) {
+      document.getElementById('usb-assignment-message').textContent = `This device is currently assigned to Node ${owner}.`;
+      assignRow.hidden = false;
+      const ownerField = document.getElementById('usb-assignment-owner');
+      if (!['move', 'swap'].includes(document.getElementById('usb-assignment-action').value)) {
+        ownerField.value = String(owner);
+      }
+      mode.dataset.owner = String(owner);
+    } else {
+      assignRow.hidden = true;
+      mode.value = '';
+      document.getElementById('usb-assignment-owner').value = '';
+    }
+  }
+  deviceSelect.addEventListener('change', () => {
+    deviceChangedByUser = true;
+    document.getElementById('usb-assignment-action').value = '';
+    document.getElementById('usb-assignment-owner').value = '';
+    mode.value = '';
+    updateSelection();
+  });
+  mode.addEventListener('change', () => {
+    document.getElementById('usb-assignment-action').value = mode.value;
+    document.getElementById('usb-assignment-owner').value = mode.value ? mode.dataset.owner || '' : '';
+  });
+  document.getElementById('usb-device-refresh').addEventListener('click', listDevices);
+  document.querySelector('form').addEventListener('submit', (event) => {
+    if (!assignRow.hidden && !mode.value) { event.preventDefault(); mode.focus(); mode.reportValidity(); }
+  });
+
+  const controls = [...document.querySelectorAll('[data-setting]')];
+  controls.forEach((control) => control.addEventListener('input', () => {
+    document.getElementById(`tune-value-${control.dataset.setting}`).value = control.value;
+    if (applying) return;
+    applyButton.disabled = !canWrite || !controls.some((item) => item.value !== initialValues[item.dataset.setting]);
+    cancelButton.disabled = !controls.some((item) => item.value !== initialValues[item.dataset.setting]);
+  }));
+  settingsButton.addEventListener('click', async () => {
+    const generation = ++settingsGeneration;
+    settingsButton.disabled = true;
+    runtimeIdentity = null;
+    initialValues = {};
+    controls.forEach((control) => { control.disabled = true; });
+    applyButton.disabled = true; cancelButton.disabled = true;
+    tuningStatus.textContent = 'Reading current driver settings…';
+    try {
+      const result = await run('read_settings');
+      if (generation !== settingsGeneration) return;
+      const output = result.output || '';
+      const devstr = output.match(/^Device String is (.+)$/im)?.[1]?.trim() || '';
+      const serial = output.match(/^Device Serial is (.+)$/im)?.[1]?.trim() || '';
+      if (!devstr) throw new Error('The current radio identity could not be read. Tuning remains disabled.');
+      runtimeIdentity = { expected_devstr: devstr, expected_serial: serial };
+      const patterns = driver === 'simpleusb'
+        ? { rx: /Rx Level currently set to (\d+)/i, txa: /Tx A Level currently set to (\d+)/i, txb: /Tx B Level currently set to (\d+)/i }
+        : { rxsquelch: /Rx Squelch currently set to (\d+)/i, txvoice: /Tx Voice Level currently set to (\d+)/i, txtone: /Tx Tone Level currently set to (\d+)/i, auxvoice: /Aux Voice Level currently set to (\d+)/i, txslimsp: /(?:Current )?tx limiter setpoint: (\d+)/i };
+      controls.forEach((control) => {
+        const match = output.match(patterns[control.dataset.setting]);
+        if (match) {
+          control.value = match[1]; control.disabled = !canWrite;
+          document.getElementById(`tune-value-${control.dataset.setting}`).value = match[1];
+          initialValues[control.dataset.setting] = match[1];
+          document.getElementById(`tune-result-${control.dataset.setting}`).textContent = '';
+        }
+      });
+      if (driver === 'usbradio') {
+        const signal = await run('read_signal');
+        if (generation !== settingsGeneration) return;
+        document.getElementById('usb-signal-status').textContent = signal.output;
+      }
+      applyButton.disabled = true;
+      cancelButton.disabled = true;
+      tuningStatus.textContent = 'Current values loaded. Adjust the controls and apply live changes.';
+    } catch (error) {
+      if (generation === settingsGeneration) tuningStatus.textContent = error.message;
+    }
+    finally {
+      if (generation === settingsGeneration) settingsButton.disabled = !canWrite;
+    }
+  });
+
+  function savedField(setting) {
+    if (driver === 'simpleusb') return { rx: 'field-simpleusb_rxmixerset', txa: 'field-simpleusb_txmixaset', txb: 'field-simpleusb_txmixbset' }[setting];
+    const outputA = document.getElementById('field-usbradio_txmixa')?.value || '';
+    const outputB = document.getElementById('field-usbradio_txmixb')?.value || '';
+    const target = setting === 'txvoice' ? 'voice' : setting === 'auxvoice' ? 'auxvoice' : '';
+    if (setting === 'rxsquelch') return 'field-usbradio_rxsquelchadj';
+    if (setting === 'txtone') return 'field-usbradio_txctcssadj';
+    if (setting === 'txslimsp') return null;
+    const matchA = outputA === target || outputA === 'composite' && target === 'voice';
+    const matchB = outputB === target || outputB === 'composite' && target === 'voice';
+    if (matchA === matchB) return null;
+    return matchA ? 'field-usbradio_txmixaset' : 'field-usbradio_txmixbset';
+  }
+  applyButton.addEventListener('click', async () => {
+    const changed = controls.filter((control) => control.value !== initialValues[control.dataset.setting]);
+    if (driver === 'usbradio' && changed.some((control) => ['txvoice', 'txtone'].includes(control.dataset.setting)) &&
+        !window.confirm('This change can key the transmitter and send a 1 kHz test tone for about five seconds. Continue?')) return;
+    applying = true;
+    applyButton.disabled = true;
+    reloadButton.disabled = true;
+    try {
+    const outcomes = await Promise.all(changed.map(async (control) => {
+      const setting = control.dataset.setting;
+      const resultEl = document.getElementById(`tune-result-${setting}`);
+      try {
+        const submittedValue = control.value;
+        const result = await run('set_value', {
+          setting, value: Number(submittedValue),
+          ...(runtimeIdentity || {}),
+          ...(setting === 'txvoice' || setting === 'txtone' ? { confirm_transmit: true } : {})
+        });
+        initialValues[setting] = submittedValue;
+        const field = savedField(setting);
+        if (field) { const input = document.getElementById(field); if (input) input.value = submittedValue; }
+        resultEl.textContent = `${result.output || 'Applied live.'}${field ? ' Save configuration to persist.' : ' No unambiguous persistent output mapping is available; this value remains live only.'}`;
+        return true;
+      } catch (error) { resultEl.textContent = `Failed: ${error.message}`; return false; }
+    }));
+    tuningStatus.textContent = `${outcomes.filter(Boolean).length} of ${outcomes.length} setting(s) applied. Successful settings remain live if another setting failed.`;
+    applying = false;
+    applyButton.disabled = !controls.some((item) => item.value !== initialValues[item.dataset.setting]);
+    cancelButton.disabled = applyButton.disabled;
+    } finally {
+      applying = false;
+      reloadButton.disabled = false;
+    }
+  });
+  cancelButton.addEventListener('click', () => {
+    controls.forEach((control) => {
+      if (initialValues[control.dataset.setting] !== undefined) control.value = initialValues[control.dataset.setting];
+      document.getElementById(`tune-value-${control.dataset.setting}`).value = control.value;
+    });
+    applyButton.disabled = true; cancelButton.disabled = true;
+    tuningStatus.textContent = 'Unsent slider edits discarded.';
+  });
+  reloadButton.addEventListener('click', async (event) => {
+    if (!window.confirm('Reload this channel driver? Saved configuration will be reapplied and unsaved live tuning may be lost.')) return;
+    settingsGeneration += 1;
+    runtimeIdentity = null;
+    settingsButton.disabled = true;
+    initialValues = {};
+    controls.forEach((control) => { control.disabled = true; });
+    applyButton.disabled = true; cancelButton.disabled = true;
+    const button = event.currentTarget; button.disabled = true;
+    tuningStatus.textContent = 'Reloading the channel driver…';
+    try {
+      const result = await run('reload_driver');
+      initialValues = {};
+      controls.forEach((control) => { control.disabled = true; });
+      applyButton.disabled = true; cancelButton.disabled = true;
+      tuningStatus.textContent = 'Driver reloaded. Read current settings before editing.';
+      await listDevices();
+    }
+    catch (error) { tuningStatus.textContent = error.message; }
+    finally { button.disabled = false; settingsButton.disabled = !canWrite; }
+  });
+  if (canWrite) listDevices();
+  else status.textContent = 'Device discovery and live tuning require a writer account.';
+})();
+
 document.querySelectorAll('[data-reset-default]').forEach((button) => {
   button.addEventListener('click', () => {
     const field = document.getElementById(button.dataset.resetDefault);
@@ -96,6 +414,12 @@ document.querySelectorAll('[data-reset-default]').forEach((button) => {
       panel.hidden = inactive;
       panel.classList.toggle('d-none', inactive);
     });
+    const usbPanel = document.getElementById('usb-device-panel');
+    if (usbPanel) {
+      const matches = selected === (usbPanel.dataset.driver === 'simpleusb' ? 'SimpleUSB' : 'Radio');
+      usbPanel.hidden = !matches;
+      usbPanel.classList.toggle('d-none', !matches);
+    }
   };
   channel.addEventListener('change', updatePanels);
   updatePanels();
