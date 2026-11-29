@@ -117,14 +117,16 @@ def _http_target(value: str) -> tuple[str | None, int | None]:
     from urllib.parse import urlsplit
 
     try:
-        parsed = urlsplit(value if "://" in value else "http://" + value)
+        has_scheme = "://" in value
+        parsed = urlsplit(value if has_scheme else "//" + value)
         hostname = parsed.hostname
         port = parsed.port
     except ValueError:
         return None, None
     if not hostname:
         return None, None
-    return hostname, port or (443 if parsed.scheme == "https" else 80)
+    secure_scheme = value[:8].lower() == "https://"
+    return hostname, port or (443 if secure_scheme else 80)
 
 
 def _node_manager_version() -> str:
