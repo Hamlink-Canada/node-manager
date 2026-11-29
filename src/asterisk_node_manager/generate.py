@@ -25,6 +25,22 @@ GENERATED_FILES = ("rpt.conf", "iax.conf", "extensions.conf", "modules.conf",
                    "rpt_http_registrations.conf")
 
 
+def effective_iax_bind_port(session) -> str:
+    """Return the bind port using the same precedence as generated iax.conf."""
+    setting = session.get(Setting, "iax_bind_port")
+    if setting is not None:
+        return setting.value
+    custom = session.scalar(select(CustomValue.value).where(
+        CustomValue.file_name == "iax.conf", CustomValue.section == "general",
+        CustomValue.key == "bindport"))
+    if custom is not None:
+        return custom
+    configured = session.scalar(select(ConfigValue).where(
+        ConfigValue.file_name == "iax.conf", ConfigValue.section == "general",
+        ConfigValue.key == "bindport"))
+    return configured.value if configured is not None else "4569"
+
+
 def section_header(section: str) -> str:
     """Render a concrete section; Asterisk inheritance is expanded by this app."""
     plain_section = re.sub(r"\([^()]*\)$", "", section)
@@ -229,9 +245,9 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 for value in custom_values:
                     if value.file_name == filename:
                         merged_values.setdefault(value.section, {})[value.key] = value
-                if filename == "iax.conf" and settings.get("iax_bind_port"):
+                if filename == "iax.conf":
                     merged_values.setdefault("general", {})["bindport"] = SimpleNamespace(
-                        value=settings["iax_bind_port"], secret=False)
+                        value=effective_iax_bind_port(session), secret=False)
                 values = [SimpleNamespace(file_name=filename, section=section, key=key,
                                           value=value.value if hasattr(value, "value") else value,
                                           secret=getattr(value, "secret", False))

@@ -25,7 +25,7 @@ from pathlib import Path
 from flask import Flask, abort, redirect, render_template, request, send_file, session, url_for
 from flask import jsonify
 from flask_bootstrap import Bootstrap5
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from waitress import serve
 
 from .config import Settings, load_settings
@@ -36,7 +36,7 @@ from .database import (acquire_database_write_lock, database_exists, database_wr
                        is_memory_database, release_database_write_lock, restore_sqlite_snapshot,
                        session_factory, sqlite_snapshot)
 from .asterisk_config import SECRET_VALUE, is_asterisk_include, is_secret_key, parse_config
-from .generate import GENERATED_FILES, render_database
+from .generate import GENERATED_FILES, effective_iax_bind_port, render_database
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node, Setting,
                      ModuleDirective, PeerMapping, SimpleUSBSettings, USBRadioSettings)
 from .structured_config import (parse_extension_rule, parse_module_directive,
@@ -272,7 +272,8 @@ def _acknowledge_pending_apply(database, operation: str, generation: int | None)
             return
         if operation == "reload_config" and state.get("level") == "restart":
             return
-        db.delete(row)
+        db.execute(delete(Setting).where(Setting.key == PENDING_APPLY_KEY,
+                                         Setting.value == row.value))
 
 
 def _set_restart_waiting(database, generation: int, waiting: bool) -> None:
@@ -1374,8 +1375,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    for key, value in entries.items()
                                    if key.lower() == "bindport"), None)
             with sessions() as db:
-                bind_port = db.get(Setting, "iax_bind_port")
-            managed_port = bind_port.value if bind_port else "4569"
+                managed_port = effective_iax_bind_port(db)
             if submitted_port is None or str(submitted_port) != managed_port:
                 abort(400, "IAX bind port is managed in Settings. Update it there instead.")
         summary = {
@@ -1437,10 +1437,10 @@ def create_app(settings: Settings | None = None) -> Flask:
             temp_path = Path(temp.name)
             uploaded.save(temp)
         previous = _sqlite_snapshot(settings.database) if database_exists(settings.database) else None
+        previous_pending_state = _pending_apply_state(settings.database)
         with sessions() as db:
-            current_bind = db.get(Setting, "iax_bind_port")
             current_generation_row = db.get(Setting, APPLY_GENERATION_KEY)
-            current_bind_port = current_bind.value if current_bind else "4569"
+            current_bind_port = effective_iax_bind_port(db)
             current_generation = int(current_generation_row.value) if current_generation_row else 0
         try:
             try:
@@ -1464,14 +1464,15 @@ def create_app(settings: Settings | None = None) -> Flask:
             try:
                 upgrade_database(settings.database)
                 with sessions.begin() as db:
-                    restored_bind_port = db.get(Setting, "iax_bind_port")
-                    restored_bind_port = restored_bind_port.value if restored_bind_port else "4569"
+                    restored_bind_port = effective_iax_bind_port(db)
                     restored_generation = db.get(Setting, APPLY_GENERATION_KEY)
                     if restored_generation is None:
                         db.add(Setting(key=APPLY_GENERATION_KEY, value=str(current_generation)))
                     elif int(restored_generation.value or 0) < current_generation:
                         restored_generation.value = str(current_generation)
-                apply_level = ("restart" if restored_bind_port != current_bind_port else "reload")
+                restart_required = (restored_bind_port != current_bind_port or
+                                    (previous_pending_state or {}).get("level") == "restart")
+                apply_level = "restart" if restart_required else "reload"
                 _request_generation(settings, mark_pending=True, apply_level=apply_level)
             except Exception:
                 if previous is not None and previous.exists():

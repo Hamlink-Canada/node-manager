@@ -4,7 +4,7 @@ from io import BytesIO
 from datetime import datetime
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import (
@@ -16,7 +16,13 @@ from asterisk_node_manager.migrate import upgrade_database
 from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, CustomValue, Network,
                                           Node, PeerMapping, Setting, SimpleUSBSettings,
                                           USBRadioSettings)
-from asterisk_node_manager.web import _apply_usb_assignment_change, _demo_diagnostic, create_app
+from asterisk_node_manager.web import (
+    _acknowledge_pending_apply,
+    _apply_usb_assignment_change,
+    _demo_diagnostic,
+    _mark_pending_apply,
+    create_app,
+)
 
 
 def _dispose(sessions, database):
@@ -348,7 +354,8 @@ def test_profile_availability_is_read_only_dynaconf_configuration(tmp_path):
     assert client.get("/networks").status_code == 404
     assert client.get("/settings").status_code == 200
     assert b'id="networksMenu"' not in client.get("/").data
-    assert client.post("/settings", data={"network_profiles_enabled": "true"}).status_code == 404
+    assert client.post("/settings", data={"network_profiles_enabled": "true"}).status_code == 400
+    assert client.get("/networks").status_code == 404
     assert client.post("/settings/network-selection", data={"enabled": "true"}).status_code == 404
 
 
@@ -672,6 +679,83 @@ def test_web_database_backup_and_restore_reverts_later_changes(tmp_path):
         _dispose(sessions, settings.database)
 
 
+def test_restore_keeps_existing_restart_requirement_when_ports_match(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Setting(key="iax_bind_port", value="4570"))
+
+    backup = client.get("/backup")
+    assert backup.status_code == 200
+    _mark_pending_apply(settings.database, "restart")
+    restored = client.post("/restore", data={
+        "database": (BytesIO(backup.data), "backup.sqlite3")
+    }, content_type="multipart/form-data")
+
+    assert restored.status_code == 302
+    state = client.get("/api/configuration-apply").get_json()["pending_apply_state"]
+    assert state["level"] == "restart"
+
+
+def test_pending_apply_ack_does_not_delete_a_concurrent_publication(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    state = _mark_pending_apply(settings.database, "reload")
+    engine = session_factory(settings.database).kw["bind"]
+    publication = {"generation": state["generation"] + 1,
+                   "level": "reload", "restart_waiting": False}
+    injected = False
+
+    def publish_before_ack(connection, cursor, statement, _parameters, _context, _executemany):
+        nonlocal injected
+        if not injected and statement.lstrip().upper().startswith("DELETE FROM SETTINGS"):
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (json.dumps(publication), "asterisk_apply_pending"))
+            cursor.execute("UPDATE settings SET value = ? WHERE key = ?",
+                           (str(publication["generation"]), "asterisk_apply_generation"))
+            injected = True
+
+    event.listen(engine, "before_cursor_execute", publish_before_ack)
+    try:
+        _acknowledge_pending_apply(settings.database, "reload_config", state["generation"])
+    finally:
+        event.remove(engine, "before_cursor_execute", publish_before_ack)
+
+    with session_factory(settings.database)() as db:
+        pending = json.loads(db.get(Setting, "asterisk_apply_pending").value)
+    assert injected
+    assert pending["generation"] == publication["generation"]
+
+
+def test_iax_editor_uses_existing_effective_bindport_without_managed_setting(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        bindport = db.scalar(select(ConfigValue).where(
+            ConfigValue.file_name == "iax.conf", ConfigValue.section == "general",
+            ConfigValue.key == "bindport"))
+        bindport.value = "4570"
+
+    unchanged = "[general]\nbindport = 4570\n"
+    preview = client.post("/files/iax.conf", data={"action": "preview", "content": unchanged})
+    assert preview.status_code == 200
+    changed = client.post("/files/iax.conf", data={
+        "action": "preview", "content": "[general]\nbindport = 4571\n"
+    })
+    assert changed.status_code == 400
+
+
 def test_file_database_restore_replaces_database_and_allows_a_later_write(monkeypatch, tmp_path):
     settings = Settings(database=tmp_path / "manager.sqlite3",
                         writer_allowlist=tmp_path / "writers",
@@ -923,7 +1007,7 @@ def test_iax_register_credentials_are_masked_and_preserved_on_save(tmp_path):
         page = client.get("/files/iax.conf")
         assert b"register =&gt; [hidden]" in page.data
         assert b"secret@host.invalid" not in page.data
-        content = ("[general]\n; added comment\nregister => [hidden]\n\n"
+        content = ("[general]\nbindport = 4569\n; added comment\nregister => [hidden]\n\n"
                    "; comment between registrations\nregister => [hidden]\n")
         preview = client.post("/files/iax.conf", data={"action": "preview", "content": content})
         assert preview.status_code == 200
@@ -935,7 +1019,8 @@ def test_iax_register_credentials_are_masked_and_preserved_on_save(tmp_path):
         generated = (settings.demo_output_directory / "iax.conf").read_text()
         assert "register => demo:secret@host.invalid" in generated
         assert "register => demo:other@host.invalid" in generated
-        unresolved = "[general]\nregister => [hidden]\nregister => [hidden]\nregister => [hidden]\n"
+        unresolved = ("[general]\nbindport = 4569\nregister => [hidden]\n"
+                      "register => [hidden]\nregister => [hidden]\n")
         preview = client.post("/files/iax.conf", data={"action": "preview", "content": unresolved})
         assert preview.status_code == 200
         response = client.post("/files/iax.conf", data={
@@ -962,7 +1047,7 @@ def test_primary_secret_values_are_restored_when_hidden_editor_value_is_unchange
         _dispose(sessions, settings.database)
         page = client.get("/files/iax.conf")
         assert b"secret = [hidden]" in page.data
-        content = "[general]\nsecret = [hidden]\n"
+        content = "[general]\nbindport = 4569\nsecret = [hidden]\n"
         saved = client.post("/files/iax.conf", data={
             "action": "commit", "confirmed": "yes", "content": content,
             "preview_hash": hashlib.sha256(content.encode()).hexdigest(),
@@ -1000,7 +1085,7 @@ def test_network_selection_setting_saves_true_value_and_readonly_page_is_safe(tm
     assert client.get("/networks").status_code == 200
     assert client.get("/settings").status_code == 200
     assert b'href="/settings"' in client.get("/").data
-    assert client.post("/settings", data={"network_profiles_enabled": "false"}).status_code == 404
+    assert client.post("/settings", data={"network_profiles_enabled": "false"}).status_code == 400
     assert b'name="network_id"' not in client.get("/networks").data
     assert client.post("/settings/default-network", data={"network_id": "1"}).status_code == 404
     enabled = client.post("/settings/network-selection", data={"enabled": "true"})

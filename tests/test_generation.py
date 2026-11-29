@@ -13,6 +13,7 @@ from asterisk_node_manager.models import (
     Network,
     Node,
     PeerMapping,
+    Setting,
     SimpleUSBSettings,
     USBRadioSettings,
 )
@@ -295,6 +296,21 @@ def test_defaults_and_updates_are_stored_separately_and_custom_values_overlay(da
     assert "bindport = 4572" in rendered
     assert "bindport = 4571" not in rendered
     assert "bindport = 4569" not in rendered
+
+
+def test_managed_iax_bindport_overrides_unmanaged_file_values(database):
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as session:
+            session.add(CustomValue(file_name="iax.conf", section="general", key="bindport",
+                                    value="4572", secret=False))
+            session.add(Setting(key="iax_bind_port", value="4573"))
+        rendered = render_database(database)["iax.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+    assert "bindport = 4573" in rendered
+    assert "bindport = 4572" not in rendered
 
 
 def test_asterisk_section_inheritance_is_expanded_without_emitting_templates(database):
