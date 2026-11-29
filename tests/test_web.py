@@ -19,6 +19,7 @@ from asterisk_node_manager.models import (Change, ConfigValue, CustomLine, Custo
 from asterisk_node_manager.web import (
     _acknowledge_pending_apply,
     _apply_usb_assignment_change,
+    _asterisk_uptime_seconds,
     _demo_diagnostic,
     _mark_pending_apply,
     _restart_observed,
@@ -824,6 +825,30 @@ def test_usbradio_signal_query_uses_configured_channel_device(tmp_path, monkeypa
 ])
 def test_restart_requires_measured_uptime_reset(baseline, uptime, observed):
     assert _restart_observed(baseline, uptime) is observed
+
+
+@pytest.mark.parametrize(("output", "expected"), [
+    ("System uptime: 1 week, 1 second", 604801),
+    ("System uptime: 1 year, 1 week, 1 second", 365 * 86400 + 604801),
+    ("System uptime: 2 weeks", 14 * 86400),
+    ("System uptime: 1 week, unknown", None),
+])
+def test_asterisk_uptime_parser_handles_long_durations_and_rejects_partial_output(
+        output, expected, tmp_path, monkeypatch):
+    from asterisk_node_manager import web as web_module
+
+    class Socket:
+        def __init__(self, _path):
+            pass
+
+        def run(self, _command):
+            return output
+
+    monkeypatch.setattr(web_module, "AsteriskSocket", Socket)
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=False,
+                        asterisk_socket=tmp_path / "asterisk.sock")
+
+    assert _asterisk_uptime_seconds(settings) == expected
 
 
 def test_module_add_save_and_restore_actions_work(tmp_path):

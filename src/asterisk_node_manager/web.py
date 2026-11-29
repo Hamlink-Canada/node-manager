@@ -335,15 +335,17 @@ def _asterisk_uptime_seconds(settings: Settings) -> int | None:
     match = re.search(r"System uptime:\s*([^\r\n]+)", output, re.IGNORECASE)
     if not match:
         return None
-    units = {"day": 86400, "hour": 3600, "minute": 60, "second": 1}
+    units = {"year": 365 * 86400, "week": 7 * 86400, "day": 86400,
+             "hour": 3600, "minute": 60, "second": 1}
     total = 0
     for part in match.group(1).split(","):
         fields = part.strip().split()
         if len(fields) != 2 or not fields[0].isdecimal():
-            continue
+            return None
         unit = fields[1].lower().rstrip("s")
-        if unit in units:
-            total += int(fields[0]) * units[unit]
+        if unit not in units:
+            return None
+        total += int(fields[0]) * units[unit]
     return total
 
 
