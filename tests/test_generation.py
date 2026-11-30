@@ -204,6 +204,10 @@ def test_private_network_mode_omits_registration_and_lookup_but_keeps_peer_mappi
             network.dns_node_domain = "nodes.example.net"
             session.add(Setting(key="private_network_mode", value="true"))
             session.add(Node(node_number=4321, name="Private node", rxchannel="Local/pseudo"))
+            session.add(CustomValue(file_name="rpt.conf", section="4321",
+                                    key="STATPOST_URL", value="https://leak.example.net"))
+            session.add(CustomLine(file_name="rpt.conf", section="4321", line_number=4,
+                                   content="NODE_LOOKUP_METHOD = dns"))
             session.add(CustomLine(file_name="iax.conf", section="general", line_number=0,
                                    content="register => 4321:secret@old.example.net"))
             session.add(PeerMapping(node_id="12345", host="radio.example.net", port=4570,
@@ -216,6 +220,9 @@ def test_private_network_mode_omits_registration_and_lookup_but_keeps_peer_mappi
     assert "node_lookup_method =" not in rpt
     assert "dns_node_domain =" not in rpt
     assert "statpost_url =" not in rpt
+    assert "https://leak.example.net" not in rpt
+    assert "STATPOST_URL" not in rpt
+    assert "NODE_LOOKUP_METHOD" not in rpt
     assert "register => 4321:secret@" not in files["iax.conf"].decode()
     assert "register => 4321:secret@" not in files["rpt_http_registrations.conf"].decode()
     assert "12345 = radio@192.0.2.5:4570/12345,NONE" in rpt

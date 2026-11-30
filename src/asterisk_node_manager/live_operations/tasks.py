@@ -41,6 +41,7 @@ class TaskRequest:
     expected_devstr: str | None = None
     expected_serial: str | None = None
     apply_generation: int | None = None
+    ami_apply_generation: int | None = None
 
 
 class LiveTaskQueue:
@@ -82,7 +83,8 @@ class LiveTaskQueue:
                device: str | None, setting: str | None, value: object,
                confirm_transmit: bool = False, expected_devstr: str | None = None,
                expected_serial: str | None = None,
-               apply_generation: int | None = None) -> dict:
+               apply_generation: int | None = None,
+               ami_apply_generation: int | None = None) -> dict:
         if driver == "usbradio" and operation == "set_value" \
                 and setting in {"txvoice", "txtone"} and not confirm_transmit:
             raise OperationError("confirm_transmit is required because this setting keys the transmitter.")
@@ -96,6 +98,7 @@ class LiveTaskQueue:
             "operation": operation,
             "node_number": node_number,
             "apply_generation": apply_generation,
+            "ami_apply_generation": ami_apply_generation,
             "baseline_uptime": value if driver == "asterisk" and operation in {"restart", "force_restart"} else None,
             "status": "queued",
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -103,7 +106,8 @@ class LiveTaskQueue:
             "_updated_monotonic": now,
         }
         task = TaskRequest(task_id, actor, driver, operation, node_number, device, setting, value,
-                           confirm_transmit, expected_devstr, expected_serial, apply_generation)
+                           confirm_transmit, expected_devstr, expected_serial, apply_generation,
+                           ami_apply_generation)
         with self._lock:
             try:
                 self._queue.put_nowait(task)
@@ -131,12 +135,14 @@ class LiveTaskQueue:
         return self.submit(actor, "asterisk", "query", None, None, query, None)
 
     def submit_control(self, actor: str, operation: str, apply_generation: int | None,
-                       baseline_uptime: int | None = None) -> dict:
+                       baseline_uptime: int | None = None, *,
+                       ami_apply_generation: int | None = None) -> dict:
         """Queue one registered Asterisk reload or restart action."""
         if operation not in {"reload_config", "reload_manager", "restart", "force_restart"}:
             raise OperationError("Choose a supported Asterisk control operation.")
         return self.submit(actor, "asterisk", operation, None, None, None, baseline_uptime,
-                           apply_generation=apply_generation)
+                           apply_generation=apply_generation,
+                           ami_apply_generation=ami_apply_generation)
 
     def get(self, task_id: str, actor: str) -> dict | None:
         self._expire()

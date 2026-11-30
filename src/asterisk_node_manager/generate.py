@@ -250,9 +250,10 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                     rpt_settings["statpost_url"] = profile["stats_post_url"]
                     rpt_settings["statpost_time"] = str(profile["stats_post_interval"])
             if private_network_mode:
-                for key in ("statpost_url", "statpost_time", "node_lookup_method",
-                            "dns_node_domain", "max_dns_node_length", "extnodefile"):
-                    rpt_settings.pop(key, None)
+                private_keys = {"statpost_url", "statpost_time", "node_lookup_method",
+                                "dns_node_domain", "max_dns_node_length", "extnodefile"}
+                rpt_settings = {key: value for key, value in rpt_settings.items()
+                                if key.lower() not in private_keys}
             nodes_context.append({
                 "node_number": node.node_number, "name": node.name,
                 "enabled": node.enabled,

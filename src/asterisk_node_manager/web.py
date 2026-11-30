@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from functools import wraps
 from pathlib import Path
 
-from flask import Flask, abort, flash, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, abort, flash, make_response, redirect, render_template, request, send_file, session, url_for
 from flask import jsonify
 from flask_bootstrap import Bootstrap5
 from sqlalchemy import delete, func, select, update
@@ -75,6 +75,7 @@ logger = logging.getLogger(__name__)
 PENDING_APPLY_KEY = "asterisk_apply_pending"
 APPLY_GENERATION_KEY = "asterisk_apply_generation"
 AMI_APPLY_PENDING_KEY = "ami_apply_pending"
+AMI_APPLY_GENERATION_KEY = "ami_apply_generation"
 APPLY_LEVEL_ORDER = {"reload": 1, "restart": 2}
 AMI_PERMISSION_DETAILS = {
     "system": "System level actions and events, including general control and status.",
@@ -100,6 +101,8 @@ AMI_PERMISSION_DETAILS = {
 }
 AMI_PERMISSIONS = tuple(AMI_PERMISSION_DETAILS)
 PRIVATE_NETWORK_SETTING = "private_network_mode"
+AMI_ACL_GENERATED_LINE = 10**6
+AMI_DEFAULT_DENIES = ("deny = 0.0.0.0/0.0.0.0", "deny = ::/0")
 
 
 def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
@@ -328,17 +331,67 @@ def _acknowledge_pending_apply(database, operation: str, generation: int | None)
                                          Setting.value == row.value))
 
 
-def _acknowledge_ami_apply(database) -> None:
-    with session_factory(database).begin() as db:
-        db.execute(delete(Setting).where(Setting.key == AMI_APPLY_PENDING_KEY))
-
-
 def _mark_ami_apply_pending(db) -> None:
     row = db.get(Setting, AMI_APPLY_PENDING_KEY)
-    if row is None:
-        db.add(Setting(key=AMI_APPLY_PENDING_KEY, value="true"))
+    try:
+        current = json.loads(row.value) if row else {}
+        current_generation = int(current.get("generation", 0)) if isinstance(current, dict) else 1
+    except (TypeError, ValueError, json.JSONDecodeError):
+        current_generation = 0
+    generation_row = db.get(Setting, AMI_APPLY_GENERATION_KEY)
+    try:
+        generation = max(int(generation_row.value) if generation_row else 0,
+                         current_generation) + 1
+    except (TypeError, ValueError):
+        generation = current_generation + 1
+    if generation_row is None:
+        db.add(Setting(key=AMI_APPLY_GENERATION_KEY, value=str(generation)))
     else:
-        row.value = "true"
+        generation_row.value = str(generation)
+    state = json.dumps({"generation": generation})
+    if row is None:
+        db.add(Setting(key=AMI_APPLY_PENDING_KEY, value=state))
+    else:
+        row.value = state
+
+
+def _acknowledge_ami_apply(database, generation: int | None) -> None:
+    if generation is None:
+        return
+    with session_factory(database).begin() as db:
+        row = db.get(Setting, AMI_APPLY_PENDING_KEY)
+        if row is None:
+            return
+        try:
+            state = json.loads(row.value)
+            current_generation = int(state.get("generation", 0)) if isinstance(state, dict) else 1
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return
+        if current_generation == generation:
+            db.execute(delete(Setting).where(Setting.key == AMI_APPLY_PENDING_KEY,
+                                             Setting.value == row.value))
+
+
+def _apply_blocklist_change(database, asterisk_socket: Path, demo_mode: bool,
+                            node_number: int, remote_node_id: str, action: str) -> str | None:
+    """Apply a persisted desired blocklist mutation and clear its outbox marker."""
+    if action not in {"put", "delete"}:
+        raise ValueError("Unknown blocklist action")
+    try:
+        if not demo_mode:
+            command = (f"database put denylist {node_number}/{remote_node_id} blocked"
+                       if action == "put" else
+                       f"database del denylist {node_number}/{remote_node_id}")
+            AsteriskSocket(asterisk_socket).run(command)
+    except OperationError as exc:
+        return str(exc)
+    key = f"denylist_pending:{node_number}:{remote_node_id}"
+    expected = json.dumps({"action": action}, sort_keys=True)
+    with session_factory(database).begin() as db:
+        row = db.get(Setting, key)
+        if row is not None and row.value == expected:
+            db.delete(row)
+    return None
 
 
 def _set_restart_waiting(database, generation: int, waiting: bool) -> None:
@@ -409,7 +462,10 @@ def _valid_source_network(value: str) -> str | None:
     if not value:
         return None
     try:
-        return str(ipaddress.ip_network(value, strict=False))
+        network = ipaddress.ip_network(value, strict=False)
+        if network.prefixlen == 0:
+            return None
+        return str(network)
     except ValueError:
         return None
 
@@ -424,6 +480,36 @@ def _set_manager_value(db, section: str, key: str, value: str) -> None:
     else:
         row.value = value
         row.secret = is_secret_key(key)
+
+
+def _replace_ami_source_acl(db, username: str, source_networks: list[str]) -> None:
+    """Replace an account's editor-managed source ACL with default-deny rules."""
+    db.execute(delete(CustomValue).where(
+        CustomValue.file_name == "manager.conf", CustomValue.section == username,
+        CustomValue.key == "permit"))
+    db.execute(delete(ConfigValue).where(
+        ConfigValue.file_name == "manager.conf", ConfigValue.section == username,
+        ConfigValue.key == "permit"))
+    lines = db.scalars(select(CustomLine).where(
+        CustomLine.file_name == "manager.conf", CustomLine.section == username,
+        CustomLine.is_default.is_(False))).all()
+    for line in lines:
+        content = line.content.strip()
+        if (content[:6].lower() == "permit"
+                and content[6:].lstrip().startswith(("=>", "="))):
+            db.delete(line)
+        elif (line.line_number >= AMI_ACL_GENERATED_LINE
+              and content.lower() in AMI_DEFAULT_DENIES):
+            db.delete(line)
+    if source_networks:
+        existing = db.scalars(select(CustomLine.line_number).where(
+            CustomLine.file_name == "manager.conf", CustomLine.section == username)).all()
+        line_number = max(AMI_ACL_GENERATED_LINE, max(existing, default=0) + 1)
+        for index, content in enumerate((*AMI_DEFAULT_DENIES,
+                                         *(f"permit = {network}" for network in source_networks))):
+            db.add(CustomLine(file_name="manager.conf", section=username,
+                              line_number=line_number + index, content=content,
+                              is_default=False))
 
 
 def _regenerate_ami_or_503(settings: Settings) -> None:
@@ -599,7 +685,7 @@ def create_app(settings: Settings | None = None) -> Flask:
         if task.driver == "asterisk" and task.operation in {"reload_config", "reload_manager"} and status == "succeeded":
             if task.operation == "reload_config":
                 _acknowledge_pending_apply(settings.database, task.operation, task.apply_generation)
-            _acknowledge_ami_apply(settings.database)
+            _acknowledge_ami_apply(settings.database, task.ami_apply_generation)
 
     live_tasks.completion_callback = complete_live_task
     inventory_snapshots: dict[str, dict] = {}
@@ -1034,9 +1120,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                iax_bind_port=bind_port,
                                private_network_mode=private_network_mode)
 
-    @app.get("/ami")
-    @login_required
-    def ami_accounts_page():
+    def render_ami_accounts(one_time_secret: tuple[str, str] | None = None):
         with sessions() as db:
             manager = _manager_values(db)
             general = manager.get("general", {})
@@ -1052,13 +1136,24 @@ def create_app(settings: Settings | None = None) -> Flask:
                                   if not account["permits"] or any(
                                       not _valid_source_network(value)
                                       for value in account["permits"])]
-        return render_template(
+        page = render_template(
             "ami-accounts.html", accounts=accounts, bindaddr=bindaddr,
             port=general.get("port", "5038"), enabled=general.get("enabled", "yes").lower() == "yes",
             permissions=AMI_PERMISSIONS, permission_details=AMI_PERMISSION_DETAILS,
             remote_listener=remote_listener, unrestricted_accounts=unrestricted_accounts,
-            ami_pending=pending_row is not None and pending_row.value.lower() == "true",
+            ami_pending=pending_row is not None,
+            one_time_secret=one_time_secret,
         )
+        response = make_response(page)
+        if one_time_secret:
+            response.headers["Cache-Control"] = "no-store, private"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
+    @app.get("/ami")
+    @login_required
+    def ami_accounts_page():
+        return render_ami_accounts()
 
     @app.post("/ami/listener")
     @write_required
@@ -1081,6 +1176,11 @@ def create_app(settings: Settings | None = None) -> Flask:
                 if unbounded:
                     abort(409, "Add a valid source network to every AMI account before enabling a remote listener.")
         with sessions.begin() as db:
+            if enabled and not address.is_loopback:
+                for account in accounts:
+                    sources = [_valid_source_network(value) for value in account["permits"]]
+                    _replace_ami_source_acl(db, str(account["username"]),
+                                            [source for source in sources if source])
             _set_manager_value(db, "general", "enabled", "yes" if enabled else "no")
             _set_manager_value(db, "general", "port", str(int(raw_port)))
             _set_manager_value(db, "general", "bindaddr", str(address))
@@ -1129,24 +1229,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                 _set_manager_value(db, username, "secret", password)
             _set_manager_value(db, username, "read", ",".join(selected_read) or "none")
             _set_manager_value(db, username, "write", ",".join(selected_write) or "none")
-            db.execute(delete(CustomValue).where(
-                CustomValue.file_name == "manager.conf", CustomValue.section == username,
-                CustomValue.key == "permit"))
-            db.execute(delete(ConfigValue).where(
-                ConfigValue.file_name == "manager.conf", ConfigValue.section == username,
-                ConfigValue.key == "permit"))
-            permit_lines = db.scalars(select(CustomLine).where(
-                CustomLine.file_name == "manager.conf", CustomLine.section == username,
-                CustomLine.is_default.is_(False))).all()
-            for line in permit_lines:
-                content = line.content.strip()
-                if (content[:6].lower() == "permit"
-                        and content[6:].lstrip().startswith(("=>", "="))):
-                    db.delete(line)
-            for index, source_network in enumerate(normalized_permits):
-                db.add(CustomLine(file_name="manager.conf", section=username,
-                                  line_number=10**6 + index,
-                                  content=f"permit = {source_network}", is_default=False))
+            _replace_ami_source_acl(db, username, normalized_permits)
             _mark_ami_apply_pending(db)
             action = "Created" if create else "Updated"
             _record_change(db, current_user() or "", f"{action} AMI account {username}",
@@ -1155,7 +1238,7 @@ def create_app(settings: Settings | None = None) -> Flask:
         dispose_database_engine(settings.database)
         _regenerate_ami_or_503(settings)
         if password:
-            flash(f"AMI secret for {username} (shown once): {password}", "success")
+            return render_ami_accounts((username, password))
         return redirect(url_for("ami_accounts_page"))
 
     @app.post("/ami/accounts")
@@ -1190,7 +1273,14 @@ def create_app(settings: Settings | None = None) -> Flask:
     def blocklists_page():
         with sessions() as db:
             nodes = list(db.scalars(select(Node).order_by(Node.node_number)))
+            pending_rows = db.scalars(select(Setting).where(
+                Setting.key.like("denylist_pending:%"))).all()
             blocklists = {}
+            pending_blocklists: dict[int, list[str]] = {}
+            for row in pending_rows:
+                parts = row.key.split(":", 2)
+                if len(parts) == 3 and parts[1].isdecimal():
+                    pending_blocklists.setdefault(int(parts[1]), []).append(parts[2])
             for node in nodes:
                 setting = db.get(Setting, f"denylist:{node.node_number}")
                 try:
@@ -1199,7 +1289,8 @@ def create_app(settings: Settings | None = None) -> Flask:
                     blocklists[node.node_number] = {}
                 if not isinstance(blocklists[node.node_number], dict):
                     blocklists[node.node_number] = {}
-        return render_template("blocklists.html", nodes=nodes, blocklists=blocklists)
+        return render_template("blocklists.html", nodes=nodes, blocklists=blocklists,
+                               pending_blocklists=pending_blocklists)
 
     def validate_blocklist_fields(node_number: int, remote_node_id: str, reason: str) -> tuple[Node, str]:
         if not remote_node_id.isdecimal() or len(remote_node_id) < 4 or len(remote_node_id) > 20:
@@ -1211,6 +1302,12 @@ def create_app(settings: Settings | None = None) -> Flask:
             if node is None:
                 abort(404)
             return node, remote_node_id
+
+    def apply_blocklist_change(node_number: int, remote_node_id: str,
+                               state: str) -> str | None:
+        """Apply one durable desired blocklist mutation to AstDB; return its error."""
+        return _apply_blocklist_change(settings.database, settings.asterisk_socket,
+                                       settings.demo_mode, node_number, remote_node_id, state)
 
     @app.post("/blocklists/<int:node_number>")
     @write_required
@@ -1232,16 +1329,21 @@ def create_app(settings: Settings | None = None) -> Flask:
                 db.add(Setting(key=key, value=json.dumps(entries, sort_keys=True)))
             else:
                 setting.value = json.dumps(entries, sort_keys=True)
-            try:
-                if not settings.demo_mode:
-                    AsteriskSocket(settings.asterisk_socket).run(
-                        f"database put denylist {node_number}/{remote_node_id} blocked")
-            except OperationError as exc:
-                abort(503, f"Asterisk did not update its denylist: {exc}")
+            pending_key = f"denylist_pending:{node_number}:{remote_node_id}"
+            pending = db.get(Setting, pending_key)
+            pending_value = json.dumps({"action": "put"}, sort_keys=True)
+            if pending is None:
+                db.add(Setting(key=pending_key, value=pending_value))
+            else:
+                pending.value = pending_value
             _record_change(db, current_user() or "", f"Blocked Node ID {remote_node_id} for Node {node_number}",
                            {"record": "denylist", "node_number": node_number,
                             "remote_node_id": remote_node_id, "operation": "create"})
-        flash(f"Node ID {remote_node_id} was added to Node {node_number}'s blocklist.", "success")
+        error = apply_blocklist_change(node_number, remote_node_id, "put")
+        if error:
+            flash(f"Node ID {remote_node_id} is saved, but Asterisk has not applied it yet: {error}", "warning")
+        else:
+            flash(f"Node ID {remote_node_id} was added to Node {node_number}'s blocklist.", "success")
         return redirect(url_for("blocklists_page"))
 
     @app.post("/blocklists/<int:node_number>/<remote_node_id>/delete")
@@ -1263,16 +1365,51 @@ def create_app(settings: Settings | None = None) -> Flask:
                     setting.value = json.dumps(entries, sort_keys=True)
                 else:
                     db.delete(setting)
-            try:
-                if not settings.demo_mode:
-                    AsteriskSocket(settings.asterisk_socket).run(
-                        f"database del denylist {node_number}/{remote_node_id}")
-            except OperationError as exc:
-                abort(503, f"Asterisk did not update its denylist: {exc}")
+            pending_key = f"denylist_pending:{node_number}:{remote_node_id}"
+            pending = db.get(Setting, pending_key)
+            pending_value = json.dumps({"action": "delete"}, sort_keys=True)
+            if pending is None:
+                db.add(Setting(key=pending_key, value=pending_value))
+            else:
+                pending.value = pending_value
             _record_change(db, current_user() or "", f"Unblocked Node ID {remote_node_id} for Node {node_number}",
                            {"record": "denylist", "node_number": node_number,
                             "remote_node_id": remote_node_id, "operation": "delete"})
-        flash(f"Node ID {remote_node_id} was removed from Node {node_number}'s blocklist.", "success")
+        error = apply_blocklist_change(node_number, remote_node_id, "delete")
+        if error:
+            flash(f"Node ID {remote_node_id} removal is saved, but Asterisk has not applied it yet: {error}", "warning")
+        else:
+            flash(f"Node ID {remote_node_id} was removed from Node {node_number}'s blocklist.", "success")
+        return redirect(url_for("blocklists_page"))
+
+    @app.post("/blocklists/<int:node_number>/sync")
+    @write_required
+    def sync_blocklist(node_number: int):
+        with sessions() as db:
+            if db.scalar(select(Node.id).where(Node.node_number == node_number)) is None:
+                abort(404)
+            rows = db.scalars(select(Setting).where(
+                Setting.key.like(f"denylist_pending:{node_number}:%"))).all()
+            pending = []
+            for row in rows:
+                try:
+                    state = json.loads(row.value).get("action")
+                except (TypeError, json.JSONDecodeError):
+                    state = None
+                remote_node_id = row.key.rsplit(":", 1)[-1]
+                if state in {"put", "delete"} and remote_node_id.isdecimal():
+                    pending.append((remote_node_id, state))
+        failures = []
+        for remote_node_id, state in pending:
+            error = apply_blocklist_change(node_number, remote_node_id, state)
+            if error:
+                failures.append(f"{remote_node_id}: {error}")
+        if failures:
+            flash("Some blocklist changes are still waiting for Asterisk: " + "; ".join(failures), "warning")
+        elif pending:
+            flash(f"Applied {len(pending)} pending blocklist change(s) to Asterisk.", "success")
+        else:
+            flash("No pending blocklist changes.", "info")
         return redirect(url_for("blocklists_page"))
 
     @app.post("/settings")
@@ -2162,10 +2299,22 @@ def create_app(settings: Settings | None = None) -> Flask:
             if baseline is None:
                 return jsonify(error="Asterisk is not responding on its control socket."), 503
             pending_state = _pending_apply_state(settings.database)
+            ami_generation = None
+            if operation in {"reload_config", "reload_manager"}:
+                with sessions() as db:
+                    ami_row = db.get(Setting, AMI_APPLY_PENDING_KEY)
+                    if ami_row is not None:
+                        try:
+                            ami_state = json.loads(ami_row.value)
+                            ami_generation = (int(ami_state.get("generation", 0))
+                                              if isinstance(ami_state, dict) else 1)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            ami_generation = None
             generation = (pending_state.get("generation")
                           if pending_state and operation == "reload_config" else None)
             try:
-                task = live_tasks.submit_control(current_user() or "", operation, generation, baseline)
+                task = live_tasks.submit_control(current_user() or "", operation, generation, baseline,
+                                                 ami_apply_generation=ami_generation)
             except queue.Full as exc:
                 return jsonify(error=str(exc)), 503, {"Retry-After": "2"}
             if operation in {"restart", "force_restart"}:
