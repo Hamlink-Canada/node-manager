@@ -2351,11 +2351,11 @@ def _editor_has_differences(current: str, candidate: str) -> bool:
         assignment = _parse_assignment_line(line)
         if assignment and is_secret_key(assignment[2]):
             indent, comment, key, separator, value, value_start = assignment
+            secret_key = (section, key, separator)
+            occurrence = secret_occurrences.get(secret_key, 0)
+            old_values = current_sections.get(secret_key, [])
+            secret_occurrences[secret_key] = occurrence + 1
             if value.strip() == SECRET_VALUE:
-                secret_key = (section, key, separator)
-                occurrence = secret_occurrences.get(secret_key, 0)
-                old_values = current_sections.get(secret_key, [])
-                secret_occurrences[secret_key] = occurrence + 1
                 if occurrence < len(old_values):
                     line = line[:value_start] + old_values[occurrence]
                     assignment = _parse_assignment_line(line)

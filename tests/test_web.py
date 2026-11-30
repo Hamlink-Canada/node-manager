@@ -924,6 +924,8 @@ def test_configuration_history_redacts_secret_values():
     repeated_secrets = "[general]\npassword=active\npassword=example\n"
     assert not _editor_has_differences(
         repeated_secrets, "[general]\npassword=[hidden]\npassword=[hidden]\n")
+    assert not _editor_has_differences(
+        repeated_secrets, "[general]\npassword=active\npassword=[hidden]\n")
     assert _editor_has_differences(
         repeated_secrets, "[general]\npassword=[hidden]\n;password=[hidden]\n")
     assert _mask_secrets(" " * 100_000) == " " * 100_000
