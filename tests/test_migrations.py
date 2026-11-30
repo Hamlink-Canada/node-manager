@@ -47,7 +47,8 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
     assert "settings" not in node_columns
     network_columns = {column["name"] for column in inspector.get_columns("networks")}
     assert {"registration_method", "http_registration_server", "iax_registration_server",
-            "stats_enabled", "stats_post_url", "node_lookup_method", "dns_node_domain"} <= network_columns
+            "stats_enabled", "stats_post_url", "node_lookup_method", "dns_node_domain",
+            "source"} <= network_columns
     assert "config" not in network_columns
 
     with engine.connect() as connection:
@@ -58,6 +59,9 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
         )).one()
         assert allstar == ("http", "register.allstarlink.org",
                            "http://stats.allstarlink.org/uhandler", "dns", "nodes.allstarlink.org")
+        assert connection.execute(text(
+            "SELECT source FROM networks WHERE stable_key='allstarlink'"
+        )).scalar_one() == "builtin"
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0001_initial_schema"
     engine.dispose()
 
@@ -87,4 +91,20 @@ def test_fresh_database_seeds_declared_configuration_defaults(tmp_path):
         assert connection.execute(text("SELECT count(*) FROM module_directives WHERE is_default=1")).scalar_one() > 0
         assert connection.execute(text("SELECT count(*) FROM extension_rules WHERE is_default=1")).scalar_one() > 0
         assert connection.execute(text("SELECT stable_key FROM networks")).scalars().all() == ["allstarlink"]
+    engine.dispose()
+
+
+def test_upgrade_repairs_network_source_on_database_at_existing_head(tmp_path):
+    database = tmp_path / "stamped-old-schema.sqlite3"
+    upgrade_database(database)
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE networks DROP COLUMN source"))
+    engine.dispose()
+
+    upgrade_database(database)
+    engine = create_engine(f"sqlite:///{database}")
+    with engine.connect() as connection:
+        assert connection.execute(text(
+            "SELECT source FROM networks WHERE stable_key='allstarlink'")).scalar_one() == "builtin"
     engine.dispose()

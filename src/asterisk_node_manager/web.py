@@ -27,6 +27,7 @@ from flask import jsonify
 from flask_bootstrap import Bootstrap5
 from sqlalchemy import delete, func, select, update
 from waitress import serve
+from werkzeug.exceptions import HTTPException
 
 from .config import Settings, load_settings
 from .encryption import (configure_encryption_key, has_encryption_key,
@@ -55,6 +56,7 @@ from .live_operations.registry import operation_names
 from .live_operations.tasks import LiveTaskQueue
 from .configuration import (
     NODE_CONFIG_FIELDS,
+    NODE_SETTING_DEFAULTS,
     apply_interface_config_values,
     apply_node_config_values,
     available_locales,
@@ -414,9 +416,61 @@ def create_app(settings: Settings | None = None) -> Flask:
                 "was queued; no CLI command was sent. Submit the operation again."
             )
 
+    def demo_saved_tuning(driver: str, device: str) -> dict[str, int] | None:
+        if not settings.demo_mode or not str(device).isdecimal():
+            return None
+        with sessions() as db:
+            node = db.scalar(select(Node).where(Node.node_number == int(device)))
+            if node is None:
+                return None
+            prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
+            if not (node.rxchannel or "").startswith(prefix):
+                return None
+            interface = node.simpleusb_settings if driver == "simpleusb" else node.usbradio_settings
+            if interface is None:
+                return None
+            filename = "simpleusb.conf" if driver == "simpleusb" else "usbradio.conf"
+            effective = interface_config_values(interface, filename, _stored_defaults(db, filename))
+            if driver == "simpleusb":
+                fields = {"rxmixerset": "rx", "txmixaset": "txa", "txmixbset": "txb"}
+            else:
+                fields = {"rxmixerset": "rxlevel", "rxsquelchadj": "rxsquelch",
+                          "txctcssadj": "txtone"}
+            saved = {}
+            for field, live_key in fields.items():
+                value = effective.get(field)
+                if value is not None:
+                    try:
+                        saved[live_key] = int(value)
+                    except (TypeError, ValueError):
+                        continue
+            if driver == "usbradio":
+                output_a, output_b = effective.get("txmixa", ""), effective.get("txmixb", "")
+                for live_key, target in (("txvoice", "voice"), ("auxvoice", "auxvoice")):
+                    match_a = output_a == target or (output_a == "composite" and target == "voice")
+                    match_b = output_b == target or (output_b == "composite" and target == "voice")
+                    if match_a == match_b:
+                        continue
+                    field = "txmixaset" if match_a else "txmixbset"
+                    try:
+                        saved[live_key] = int(effective[field])
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            return saved
+
+    def demo_configured_devices(driver: str) -> list[str]:
+        if not settings.demo_mode:
+            return []
+        prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
+        with sessions() as db:
+            return [str(number) for number in db.scalars(
+                select(Node.node_number).where(Node.rxchannel.like(f"{prefix}%")))]
+
     live_tasks = LiveTaskQueue(
         settings.asterisk_socket, demo_mode=settings.demo_mode,
         binding_validator=validate_live_task_binding,
+        demo_saved_values=demo_saved_tuning if settings.demo_mode else None,
+        demo_configured_devices=demo_configured_devices if settings.demo_mode else None,
     )
     def complete_live_task(task, status: str) -> None:
         if task.driver == "asterisk" and task.operation == "reload_config" and status == "succeeded":
@@ -704,7 +758,10 @@ def create_app(settings: Settings | None = None) -> Flask:
         with sessions() as db:
             peer_mappings = db.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
         return render_template("peers.html", peer_mappings=peer_mappings,
-                               dns_refresh_interval=settings.dns_refresh_interval)
+                               dns_refresh_interval=settings.dns_refresh_interval,
+                               peer_values={"node_id": "", "host": "", "port": ""},
+                               peer_errors={}, editing_node_id=None,
+                               peer_edit_values={})
 
     @app.post("/peers")
     @write_required
@@ -730,7 +787,19 @@ def create_app(settings: Settings | None = None) -> Flask:
                 request.form.get("node_id", ""), request.form.get("host", ""),
                 request.form.get("port", ""))
         except ValueError as error:
-            abort(400, str(error))
+            message = str(error)
+            field = "node_id" if message.startswith("Node ID") else "port" if message.startswith("IAX port") else "host"
+            editing_node_id = request.form.get("existing_node_id") if action == "update" else None
+            with sessions() as db:
+                peer_mappings = db.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
+            return render_template("peers.html", peer_mappings=peer_mappings,
+                                   dns_refresh_interval=settings.dns_refresh_interval,
+                                   peer_values=({"node_id": "", "host": "", "port": ""}
+                                                if editing_node_id else
+                                                {key: request.form.get(key, "") for key in ("node_id", "host", "port")}),
+                                   peer_errors={field: message}, editing_node_id=editing_node_id,
+                                   peer_edit_values={key: request.form.get(key, "")
+                                                     for key in ("node_id", "host", "port")}), 400
 
         old_node_id = request.form.get("existing_node_id", "") if action == "update" else None
         with sessions.begin() as db:
@@ -739,7 +808,16 @@ def create_app(settings: Settings | None = None) -> Flask:
                 abort(404)
             existing = db.get(PeerMapping, node_id)
             if existing is not None and existing is not mapping:
-                abort(409, "That Node ID already has a peer mapping")
+                conflict = "That Node ID already has a peer mapping"
+                peer_mappings = db.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
+                response = render_template("peers.html", peer_mappings=peer_mappings,
+                    dns_refresh_interval=settings.dns_refresh_interval,
+                    peer_values=({"node_id": "", "host": "", "port": ""} if old_node_id else
+                                 {key: request.form.get(key, "") for key in ("node_id", "host", "port")}),
+                    peer_errors={"node_id": conflict}, editing_node_id=old_node_id,
+                    peer_edit_values={key: request.form.get(key, "")
+                                      for key in ("node_id", "host", "port")})
+                return response, 409
             operation = "update" if mapping else "create"
             if mapping is None:
                 mapping = PeerMapping(node_id=node_id, host=host, port=port,
@@ -777,7 +855,8 @@ def create_app(settings: Settings | None = None) -> Flask:
                                default_network=(values.get("default_network_key") or settings.default_network
                                                 if values.get("advanced_node_networks") == "true"
                                                 else settings.default_network),
-                               advanced_networks=(values.get("advanced_node_networks") == "true"))
+                               advanced_networks=(values.get("advanced_node_networks") == "true"),
+                               profile_error=request.args.get("error"))
 
     @app.get("/networks/add")
     @write_required
@@ -785,7 +864,21 @@ def create_app(settings: Settings | None = None) -> Flask:
         require_network_profiles()
         return render_template("network-form.html", source="manual",
                                fields=NETWORK_FIELD_DEFINITIONS,
-                               values=NETWORK_DEFAULTS, errors={})
+                               values={**NETWORK_DEFAULTS, "key": "", "name": ""}, errors={},
+                               form_error=None, network_id=None)
+
+    @app.get("/networks/<int:network_id>/edit")
+    @write_required
+    def edit_network_page(network_id: int):
+        require_network_profiles()
+        with sessions() as db:
+            network = db.get(Network, network_id)
+            if network is None or network.source != "manual":
+                abort(404)
+            values = {**network_fields(network), "key": network.stable_key, "name": network.name}
+        return render_template("network-form.html", source="manual",
+                               fields=NETWORK_FIELD_DEFINITIONS, values=values,
+                               errors={}, form_error=None, network_id=network_id)
 
     @app.get("/networks/import")
     @write_required
@@ -1036,6 +1129,15 @@ def create_app(settings: Settings | None = None) -> Flask:
             field_defaults = dict(rpt_defaults)
             field_defaults.update({f"simpleusb_{key}": value for key, value in simpleusb_defaults.items()})
             field_defaults.update({f"usbradio_{key}": value for key, value in usbradio_defaults.items()})
+            existing_secret_keys = set()
+            for row in db.scalars(select(ConfigValue).where(ConfigValue.section == str(node_number))):
+                if row.secret:
+                    prefix = {"simpleusb.conf": "simpleusb_", "usbradio.conf": "usbradio_"}.get(row.file_name, "")
+                    existing_secret_keys.add(prefix + row.key)
+            for row in db.scalars(select(CustomValue).where(CustomValue.section == str(node_number))):
+                if row.secret:
+                    prefix = {"simpleusb.conf": "simpleusb_", "usbradio.conf": "usbradio_"}.get(row.file_name, "")
+                    existing_secret_keys.add(prefix + row.key)
             existing = node_config_values(node, rpt_defaults)
             for value in db.scalars(select(ConfigValue).where(
                     ConfigValue.file_name == "rpt.conf",
@@ -1118,6 +1220,10 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    usb_serial=request.form.get(error_usb_prefix + "serial", existing.get(error_usb_prefix + "serial", "")),
                                    usb_conflicts=assignment_conflicts.get(error_usb_driver, []),
                                    usb_assignments=active_assignments.get(error_usb_driver, [])), 400
+        changes = _configuration_changes({**NODE_SETTING_DEFAULTS, **field_defaults, **existing},
+                                         values, existing_secret_keys)
+        if not changes:
+            return redirect(url_for("node_configuration", node_id=node_id))
         with sessions.begin() as db:
             node = db.get(Node, node_id)
             if node is None:
@@ -1160,7 +1266,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                     row.value = value
             _record_change(db, current_user() or "", f"Updated configuration for node {node.node_number}",
                            {"record": "node_configuration", "node_number": node.node_number,
-                            "keys": sorted(values)})
+                            "changes": changes})
         dispose_database_engine(settings.database)
         _regenerate_or_503(settings)
         return redirect(url_for("node_configuration", node_id=node_id))
@@ -1259,19 +1365,23 @@ def create_app(settings: Settings | None = None) -> Flask:
     def import_network():
         require_network_profiles()
         if request.form.get("action") == "commit":
-            profile = _network_profile_from_form(request.form)
+            try:
+                profile = _network_profile_from_form(request.form)
+            except HTTPException as exc:
+                return render_template("network-import.html", form_error=exc.description), exc.code
         else:
             uploaded = request.files.get("network")
             if uploaded is None:
-                abort(400, "Choose a network JSON file")
+                return render_template("network-import.html", form_error="Choose a network JSON file."), 400
             try:
                 profile = json.loads(uploaded.read().decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                abort(400, "Network file must contain valid UTF-8 JSON")
+                return render_template("network-import.html",
+                    form_error="The selected file must contain valid UTF-8 JSON."), 400
         try:
             profile = parse_network_profile(profile)
         except ValueError as exc:
-            abort(400, str(exc))
+            return render_template("network-import.html", form_error=str(exc)), 400
         stable_key, name = profile["key"], profile["name"]
         with sessions() as db:
             exists = db.scalar(select(Network.id).where(Network.stable_key == stable_key)) is not None
@@ -1282,10 +1392,12 @@ def create_app(settings: Settings | None = None) -> Flask:
             network = db.scalar(select(Network).where(Network.stable_key == stable_key))
             if network is None:
                 network = Network(stable_key=stable_key, name=name.strip(), schema_version=2,
+                                  source="imported",
                                   **network_overrides(profile))
                 db.add(network)
             else:
                 network.name, network.schema_version = name.strip(), 2
+                network.source = "imported"
                 _store_network_overrides(network, profile)
             _record_change(db, current_user() or "", f"Imported network profile {name.strip()}",
                            {"record": "network", "stable_key": stable_key, "operation": "upsert"})
@@ -1297,21 +1409,87 @@ def create_app(settings: Settings | None = None) -> Flask:
     @write_required
     def create_network():
         require_network_profiles()
-        profile = _network_profile_from_form(request.form)
+        try:
+            profile = _network_profile_from_form(request.form)
+        except HTTPException as exc:
+            return render_template("network-form.html", source="manual",
+                fields=NETWORK_FIELD_DEFINITIONS, values=_network_form_values(request.form),
+                errors=_network_form_errors(exc.description), form_error=exc.description,
+                network_id=None), exc.code
         stable_key, name = profile["key"], profile["name"]
         with sessions() as db:
             exists = db.scalar(select(Network.id).where(Network.stable_key == stable_key)) is not None
         if exists:
-            abort(409, "That network key already exists; use profile upload to update it")
+            return render_template("network-form.html", source="manual",
+                fields=NETWORK_FIELD_DEFINITIONS, values=_network_form_values(request.form),
+                errors={"key": "That network key already exists; use profile upload to update it."},
+                form_error="That network key already exists. Use Import network to update an existing profile.",
+                network_id=None), 409
         if request.form.get("action") != "commit":
             return render_template("network-preview.html", profile=profile,
                                    exists=False, source="manual",
                                    field_definitions=NETWORK_FIELD_DEFINITIONS)
         with sessions.begin() as db:
-            db.add(Network(stable_key=stable_key, name=name, schema_version=2,
+            db.add(Network(stable_key=stable_key, name=name, schema_version=2, source="manual",
                            **network_overrides(profile)))
             _record_change(db, current_user() or "", f"Added network profile {name}",
                            {"record": "network", "stable_key": stable_key, "operation": "create"})
+        dispose_database_engine(settings.database)
+        _regenerate_or_503(settings)
+        return redirect(url_for("networks_page"))
+
+    @app.post("/networks/<int:network_id>/edit")
+    @write_required
+    def edit_network(network_id: int):
+        require_network_profiles()
+        with sessions() as db:
+            network = db.get(Network, network_id)
+            if network is None or network.source != "manual":
+                abort(404)
+            stable_key = network.stable_key
+        form = request.form.copy()
+        form["key"] = stable_key
+        try:
+            profile = _network_profile_from_form(form)
+        except HTTPException as exc:
+            values = _network_form_values(request.form)
+            values["key"] = stable_key
+            return render_template("network-form.html", source="manual",
+                fields=NETWORK_FIELD_DEFINITIONS, values=values,
+                errors=_network_form_errors(exc.description),
+                form_error=exc.description, network_id=network_id), exc.code
+        if request.form.get("action") != "commit":
+            return render_template("network-preview.html", profile=profile,
+                exists=True, source="manual", field_definitions=NETWORK_FIELD_DEFINITIONS,
+                edit_url=url_for("edit_network", network_id=network_id))
+        with sessions.begin() as db:
+            network = db.get(Network, network_id)
+            network.name = profile["name"]
+            _store_network_overrides(network, profile)
+            _record_change(db, current_user() or "", f"Updated network profile {profile['name']}",
+                           {"record": "network", "stable_key": stable_key, "operation": "update"})
+        dispose_database_engine(settings.database)
+        _regenerate_or_503(settings)
+        return redirect(url_for("networks_page"))
+
+    @app.post("/networks/<int:network_id>/delete")
+    @write_required
+    def delete_network(network_id: int):
+        require_network_profiles()
+        with sessions.begin() as db:
+            network = db.get(Network, network_id)
+            if network is None or network.source != "manual":
+                abort(404)
+            stored_settings = {row.key: row.value for row in db.scalars(select(Setting))}
+            default_keys = {settings.default_network, stored_settings.get("default_network_key")}
+            if network.stable_key in default_keys:
+                return redirect(url_for("networks_page", error="This profile is the default network. Select a different default before removing it."))
+            if db.scalar(select(Node.id).where(Node.network_id == network.id).limit(1)) is not None:
+                return redirect(url_for("networks_page", error="This profile is assigned to one or more nodes. Change those assignments before removing it."))
+            stable_key, name = network.stable_key, network.name
+            db.delete(network)
+            _record_change(db, current_user() or "", f"Removed network profile {name}",
+                           {"record": "network", "stable_key": stable_key, "operation": "delete"})
         dispose_database_engine(settings.database)
         _regenerate_or_503(settings)
         return redirect(url_for("networks_page"))
@@ -1400,7 +1578,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    preview=None, error=None, can_write=current_user() in writers())
         if current_user() not in writers():
             abort(403)
-        content = request.form.get("content", "")
+        content = _safe_hash_comments(request.form.get("content", ""))
         values, preserved = parse_config(filename, content)
         if filename == "iax.conf":
             submitted_port = next((value for section, entries in values.items()
@@ -1425,6 +1603,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             preview_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
             return render_template("editor.html", filename=filename, content=content,
                                    preview=summary, diff=diff, preview_hash=preview_hash,
+                                   has_differences=_editor_has_differences(current, content),
                                    error=None, can_write=True)
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if (request.form.get("action") != "commit" or request.form.get("confirmed") != "yes"
@@ -1682,6 +1861,52 @@ def create_app(settings: Settings | None = None) -> Flask:
                 task, current_user() or "", live_tasks.completion_time(task_id, current_user() or ""))
         return jsonify(task)
 
+    @app.errorhandler(HTTPException)
+    def render_form_error(error):
+        """Keep common validation/conflict failures inside the styled form."""
+        endpoint = request.endpoint
+        if request.method != "POST" or error.code not in {400, 409}:
+            return error
+        if endpoint == "node_configuration":
+            if current_user() is None:
+                return error
+            node_id = request.view_args.get("node_id") if request.view_args else None
+            with sessions() as db:
+                node = db.get(Node, node_id) if node_id is not None else None
+                if node is None:
+                    return error
+                node_number, node_name = node.node_number, node.name
+                conflicts = {driver: _usb_assignment_conflicts(db, node, driver)
+                             for driver in ("simpleusb", "usbradio")}
+                assignments = {driver: _active_usb_assignments(db, driver)
+                               for driver in ("simpleusb", "usbradio")}
+            driver = ("simpleusb" if request.form.get("rxchannel", "").startswith("SimpleUSB/") else
+                      "usbradio" if request.form.get("rxchannel", "").startswith("Radio/") else "")
+            prefix = "simpleusb_" if driver == "simpleusb" else "usbradio_"
+            groups = node_field_groups(node_number, request.form, request_locale(),
+                                       include_other_interfaces=True)
+            return render_template("node-configuration.html", node_id=node_id,
+                node_number=node_number, node_name=node_name,
+                groups=[group for group in groups if not group["advanced"]],
+                advanced_groups=[group for group in groups if group["advanced"]],
+                advanced_view=request.form.get("advanced_view") == "yes",
+                can_write=current_user() in writers(),
+                errors={"form": error.description, "usb_assignment_action": error.description},
+                usb_driver=driver, usb_inventory_token=request.form.get("usb_inventory_token", ""),
+                usb_assignment_action=request.form.get("usb_assignment_action", ""),
+                usb_assignment_owner=request.form.get("usb_assignment_owner", ""),
+                usb_devstr=request.form.get(prefix + "devstr", "") if driver else "",
+                usb_serial=request.form.get(prefix + "serial", "") if driver else "",
+                usb_conflicts=conflicts.get(driver, []), usb_assignments=assignments.get(driver, [])), error.code
+        if endpoint == "edit_file":
+            if current_user() is None:
+                return error
+            filename = request.view_args.get("filename") if request.view_args else ""
+            return render_template("editor.html", filename=filename,
+                content=request.form.get("content", ""), preview=None, error=error.description,
+                can_write=current_user() in writers()), error.code
+        return error
+
     return app
 
 
@@ -1818,6 +2043,30 @@ def _network_profile_from_form(form) -> dict:
         abort(400, str(exc))
 
 
+def _network_form_values(form) -> dict:
+    values = {"key": form.get("key", ""), "name": form.get("name", "")}
+    for definition in NETWORK_FIELD_DEFINITIONS:
+        key = definition["key"]
+        raw = form.get(key, NETWORK_DEFAULTS[key])
+        if definition["type"] == "boolean":
+            values[key] = raw in {"true", "yes", "1", "on", True}
+        else:
+            values[key] = raw
+    return values
+
+
+def _network_form_errors(message: str) -> dict[str, str]:
+    for definition in NETWORK_FIELD_DEFINITIONS:
+        key = definition["key"]
+        if message.startswith(f"{key} ") or message == key:
+            return {key: message}
+    if "key" in message.lower():
+        return {"key": message}
+    if "name" in message.lower():
+        return {"name": message}
+    return {}
+
+
 def _store_network_overrides(network: Network, profile: dict) -> None:
     overrides = network_overrides(profile)
     for key in NETWORK_DEFAULTS:
@@ -1853,6 +2102,27 @@ def _sqlite_snapshot(database: str | Path) -> Path:
 def _record_change(db, actor: str, summary: str, details: dict | None = None) -> None:
     latest = db.scalar(select(func.max(Change.revision))) or 0
     db.add(Change(actor=actor, summary=summary, revision=latest + 1, details=details or {}))
+
+
+def _configuration_changes(existing: dict, values: dict,
+                           secret_keys: set[str] | None = None) -> list[dict]:
+    """Describe only normalized settings that differ, without exposing secrets."""
+    changes = []
+    for key in sorted(values):
+        old_value = "" if existing.get(key) is None else str(existing.get(key, ""))
+        new_value = "" if values[key] is None else str(values[key])
+        if old_value == new_value:
+            continue
+        definition = NODE_CONFIG_FIELDS.get(key, {})
+        secret = bool(definition.get("secret") or is_secret_key(key) or
+                      key in (secret_keys or set()))
+        changes.append({
+            "key": key,
+            "old_value": "[redacted]" if secret else old_value,
+            "new_value": "[redacted]" if secret else new_value,
+            "redacted": secret,
+        })
+    return changes
 
 
 def _stored_defaults(db, filename: str) -> dict[str, str]:
@@ -1978,6 +2248,12 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
             stripped = line.strip()
             if not stripped or stripped.startswith(";") or (
                     stripped.startswith("#") and not is_asterisk_include(line)):
+                baseline_key = (section, stripped)
+                if default_lines[baseline_key]:
+                    default_lines[baseline_key] -= 1
+                    continue
+                db.add(CustomLine(file_name=filename, section=section, line_number=index,
+                                  content=line, is_default=False))
                 continue
             is_structured = ((filename == "modules.conf" and parse_module_directive(line))
                              or (filename == "extensions.conf" and parse_extension_rule(line)))
@@ -2008,13 +2284,99 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
 def _mask_secrets(text: str) -> str:
     masked = []
     for line in text.splitlines():
-        match = re.match(r"^(\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
-        if match and not line.lstrip().startswith((";", "#")):
-            indent, key, separator, value = match.groups()
-            if is_secret_key(key.strip()) and value.strip():
-                line = f"{indent}{key} {separator} {SECRET_VALUE}"
+        assignment = _parse_assignment_line(line)
+        if assignment is not None:
+            indent, comment, key, separator, value, _value_start = assignment
+            if is_secret_key(key) and value.strip():
+                line = f"{indent}{comment}{key} {separator} {SECRET_VALUE}"
         masked.append(line)
     return "\n".join(masked) + ("\n" if text.endswith("\n") else "")
+
+
+def _parse_assignment_line(line: str):
+    """Split a config assignment in one linear scan, including commented assignments."""
+    indent_length = len(line) - len(line.lstrip())
+    indent = line[:indent_length]
+    remainder = line[indent_length:]
+    comment = ""
+    if remainder.startswith((";", "#")):
+        comment = remainder[0]
+        remainder = remainder[1:]
+        whitespace_length = len(remainder) - len(remainder.lstrip())
+        comment += remainder[:whitespace_length]
+        remainder = remainder[whitespace_length:]
+    arrow_index = remainder.find("=>")
+    equal_index = remainder.find("=")
+    if arrow_index >= 0 and (equal_index < 0 or arrow_index <= equal_index):
+        separator, separator_index = "=>", arrow_index
+    elif equal_index >= 0:
+        separator, separator_index = "=", equal_index
+    else:
+        return None
+    key = remainder[:separator_index].rstrip()
+    value_start = separator_index + len(separator)
+    while value_start < len(remainder) and remainder[value_start].isspace():
+        value_start += 1
+    value = remainder[value_start:]
+    full_value_start = len(indent) + len(comment) + value_start
+    return indent, comment, key, separator, value, full_value_start
+
+
+def _editor_has_differences(current: str, candidate: str) -> bool:
+    """Compare editor text while treating the displayed secret marker as unchanged."""
+    current_sections = {}
+    section = ""
+    normalized_current = []
+    for line in current.splitlines():
+        header = re.match(r"^\s*\[([^]]+)\]", line)
+        if header:
+            section = header.group(1)
+            normalized_current.append(line)
+            continue
+        assignment = _parse_assignment_line(line)
+        if assignment and is_secret_key(assignment[2]):
+            indent, comment, key, separator, value, _value_start = assignment
+            current_sections.setdefault((section, key, separator), []).append(value)
+            line = f"{indent}{comment}{key} {separator} {value}"
+        normalized_current.append(line)
+    normalized = []
+    secret_occurrences = {}
+    section = ""
+    for line in candidate.splitlines():
+        header = re.match(r"^\s*\[([^]]+)\]", line)
+        if header:
+            section = header.group(1)
+            normalized.append(line)
+            continue
+        assignment = _parse_assignment_line(line)
+        if assignment and is_secret_key(assignment[2]):
+            indent, comment, key, separator, value, value_start = assignment
+            secret_key = (section, key, separator)
+            occurrence = secret_occurrences.get(secret_key, 0)
+            old_values = current_sections.get(secret_key, [])
+            secret_occurrences[secret_key] = occurrence + 1
+            if value.strip() == SECRET_VALUE:
+                if occurrence < len(old_values):
+                    line = line[:value_start] + old_values[occurrence]
+                    assignment = _parse_assignment_line(line)
+                    indent, comment, key, separator, value, _value_start = assignment
+            line = f"{indent}{comment}{key} {separator} {value}"
+        normalized.append(line)
+    normalized_current_text = "\n".join(normalized_current) + ("\n" if current.endswith("\n") else "")
+    normalized_text = "\n".join(normalized) + ("\n" if candidate.endswith("\n") else "")
+    return normalized_current_text != normalized_text
+
+
+def _safe_hash_comments(text: str) -> str:
+    """Keep hash comments as comments; only Asterisk include directives stay active."""
+    safe_lines = []
+    for line in text.splitlines():
+        indent_length = len(line) - len(line.lstrip())
+        indent, content = line[:indent_length], line[indent_length:]
+        if content.startswith("#") and not re.match(r"#(?:try)?include\b", content, re.IGNORECASE):
+            line = f"{indent};{content}"
+        safe_lines.append(line)
+    return "\n".join(safe_lines) + ("\n" if text.endswith("\n") else "")
 
 
 def _set_custom_value(db, filename: str, section: str, key: str, value: str) -> None:

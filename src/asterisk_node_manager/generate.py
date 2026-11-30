@@ -47,6 +47,15 @@ def section_header(section: str) -> str:
     return f"[{plain_section}]"
 
 
+def _safe_custom_comment(content: str) -> str:
+    """Prevent preserved hash lines from becoming active Asterisk directives."""
+    indent_length = len(content) - len(content.lstrip())
+    indent, body = content[:indent_length], content[indent_length:]
+    if body.startswith("#") and not re.match(r"#(?:try)?include\b", body, re.IGNORECASE):
+        return f"{indent};{body}"
+    return content
+
+
 def _expand_asterisk_templates(values: list, custom: list) -> tuple[list, list]:
     """Materialize Asterisk section inheritance before rendering concrete sections."""
     all_sections = {item.section for item in [*values, *custom] if item.section}
@@ -172,6 +181,8 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
         custom_lines = list(session.scalars(select(CustomLine).order_by(
             CustomLine.file_name, CustomLine.section, CustomLine.line_number, CustomLine.id)))
         custom_lines = [line for line in custom_lines if not line.is_deleted]
+        custom_lines = [SimpleNamespace(**{**vars(line), "content": _safe_custom_comment(line.content)})
+                        for line in custom_lines]
         module_directives = list(session.scalars(select(ModuleDirective).order_by(
             ModuleDirective.section, ModuleDirective.line_number, ModuleDirective.id)))
         extension_rules = list(session.scalars(select(ExtensionRule).order_by(
@@ -432,25 +443,10 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                         *(value.section for value in values),
                     ]),
                     section_header=section_header)
-            output[filename] = _without_comments(content).encode("utf-8")
+            # Configuration editor previews count comments and blank lines as
+            # preserved input, so generated text must keep them intact.
+            output[filename] = content.encode("utf-8")
     return output
-
-
-def _without_comments(content: str) -> str:
-    """Remove full-line and inline Asterisk comments from rendered output."""
-    from .asterisk_config import _split_inline_comment
-
-    lines = []
-    for line in content.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith(";") or (stripped.startswith("#") and not
-                                         stripped.lower().startswith(("#include", "#tryinclude"))):
-            continue
-        if "=" in line or "=>" in line:
-            line, _comment = _split_inline_comment(line)
-        if line.strip():
-            lines.append(line.rstrip())
-    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def hashes(files: dict[str, bytes]) -> dict[str, str]:

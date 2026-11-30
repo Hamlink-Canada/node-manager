@@ -4,6 +4,8 @@ from pathlib import Path
 import sqlite3
 import re
 
+from sqlalchemy import inspect, text
+
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -35,6 +37,17 @@ def upgrade_database(database: str | Path) -> None:
     with engine.connect() as connection:
         config.attributes["connection"] = connection
         command.upgrade(config, "head")
+    # This project is still using a single fresh-install revision. Keep an
+    # idempotent compatibility check here for databases stamped at that head
+    # before Network.source was added, without introducing another revision.
+    with engine.begin() as connection:
+        if "networks" in inspect(connection).get_table_names():
+            columns = {column["name"] for column in inspect(connection).get_columns("networks")}
+            if "source" not in columns:
+                connection.execute(text(
+                    "ALTER TABLE networks ADD COLUMN source VARCHAR(12) NOT NULL DEFAULT 'manual'"))
+                connection.execute(text(
+                    "UPDATE networks SET source='builtin' WHERE stable_key='allstarlink'"))
     _seed_configuration_defaults(database)
     if not is_memory_database(database):
         engine.dispose()

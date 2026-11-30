@@ -33,7 +33,7 @@ NETWORK_DEFAULTS = {
 NETWORK_FIELD_DEFINITIONS = (
     {"key": "registration_method", "label": "Registration method", "type": "choice",
      "choices": (("http", "HTTP"), ("iax", "IAX"), ("none", "Disabled")),
-     "help": "Choose the network registration transport. Use one method; HTTP is the current AllStarLink default."},
+     "help": "Choose which registration method this network currently uses. Both endpoint settings remain available so you can change methods later."},
     {"key": "http_registration_server", "label": "HTTP registration server", "type": "text",
      "help": "Host name (optionally with port) used for HTTP node registration."},
     {"key": "iax_registration_server", "label": "IAX registration server", "type": "text",
@@ -176,11 +176,13 @@ def load_network_profiles(directory: str | Path, database: str | Path) -> int:
                 network = db.scalar(select(Network).where(Network.stable_key == profile["key"]))
                 if network is None:
                     network = Network(stable_key=profile["key"], name=profile["name"],
-                                      schema_version=2, **network_overrides(profile))
+                                      schema_version=2, source="imported",
+                                      **network_overrides(profile))
                     db.add(network)
                 else:
                     network.name = profile["name"]
                     network.schema_version = 2
+                    network.source = "imported"
                     overrides = network_overrides(profile)
                     for key in NETWORK_DEFAULTS:
                         setattr(network, key, overrides.get(key))

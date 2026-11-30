@@ -46,11 +46,15 @@ class TaskRequest:
 class LiveTaskQueue:
     def __init__(self, asterisk_socket: Path, demo_mode: bool = False,
                  clock: Callable[[], float] = time.monotonic,
-                 binding_validator: Callable[[TaskRequest], None] | None = None):
+                 binding_validator: Callable[[TaskRequest], None] | None = None,
+                 demo_saved_values: Callable[[str, str], dict[str, int] | None] | None = None,
+                 demo_configured_devices: Callable[[str], list[str]] | None = None):
         self.asterisk_socket = asterisk_socket
         self.demo_mode = demo_mode
         self.clock = clock
         self.binding_validator = binding_validator
+        self.demo_saved_values = demo_saved_values
+        self.demo_configured_devices = demo_configured_devices
         self.completion_callback: Callable[[TaskRequest, str], None] | None = None
         self._queue: queue.Queue[TaskRequest] = queue.Queue(maxsize=QUEUE_CAPACITY)
         self._tasks: OrderedDict[str, dict] = OrderedDict()
@@ -282,9 +286,15 @@ class LiveTaskQueue:
                 raise OperationError(f"Node {task.node_number} has no assigned {task.driver} device.")
             return self._mock(replace(task, operation="read_settings", device=str(task.node_number)))
         if task.operation == "reload_driver":
-            for key in list(self._demo_values):
-                if key[0] == task.driver:
-                    self._demo_values[key] = self._initial_demo_values(task.driver, key[1])
+            devices = {key[1] for key in self._demo_values if key[0] == task.driver}
+            if self.demo_configured_devices is not None:
+                devices.update(self.demo_configured_devices(task.driver))
+            for device in devices:
+                key = (task.driver, device)
+                restored = self._initial_demo_values(task.driver, device)
+                if self.demo_saved_values is not None:
+                    restored.update(self.demo_saved_values(task.driver, device) or {})
+                self._demo_values[key] = restored
             module = "chan_simpleusb.so" if task.driver == "simpleusb" else "chan_usbradio.so"
             return {"output": f"Module '{module}' reloaded successfully."}
         device_key = task.device or str(task.node_number or "1000")

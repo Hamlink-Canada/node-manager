@@ -176,6 +176,7 @@ def test_demo_mode_login_and_node_configuration_work_without_writer_socket(tmp_p
             node_id = session.query(Node).filter_by(node_number=1000).one().id
         response = client.get(f"/nodes/{node_id}/configuration")
         assert response.status_code == 200
+        assert b"usb-device-refresh-col" in response.data
         assert b"Advanced settings" in response.data
         assert b'data-reset-default="field-hangtime"' in response.data
         assert b'Default: <code>6000</code>' in response.data
@@ -242,7 +243,9 @@ def test_read_only_peer_page_shows_dns_error_and_last_successful_refresh(tmp_pat
     response = client.get("/peers")
 
     assert response.status_code == 200
-    assert b"temporary DNS failure" in response.data
+    assert b"DNS lookup failed. Check the hostname or network connection." in response.data
+    assert b"temporary DNS failure" not in response.data
+    assert b"Waiting for first check" not in response.data
     assert b"Last successful refresh: 2025-01-02 03:04:00 UTC" in response.data
     assert b"Last checked: 2025-01-02 04:05:00 UTC" in response.data
     assert b"[2001:db8::5]:4570" in response.data
@@ -517,6 +520,7 @@ def test_network_profile_upload_validates_and_updates_by_stable_key(tmp_path):
             network = session.query(Network).filter_by(stable_key="example.net").one()
             assert network.id == original_id
             assert network.name == "Updated network"
+            assert network.source == "imported"
             assert network.http_registration_server == "updated.invalid"
             assert network.registration_method is None
             assert session.query(Network).filter_by(stable_key="allstarlink").count() == 1
@@ -536,6 +540,10 @@ def test_network_add_and_import_are_separate_pages(tmp_path):
     assert b"href=\"/networks/add\"" in overview.data
     assert b"href=\"/networks/import\"" in overview.data
     assert b'name="config"' not in overview.data
+    add_form = client.get("/networks/add")
+    assert b"Both HTTP and IAX endpoints can be entered here" in add_form.data
+    assert b'name="http_registration_server"' in add_form.data
+    assert b'name="iax_registration_server"' in add_form.data
     navbar = client.get("/").data
     assert b'<button class="nav-link dropdown-toggle" type="button" id="nodesMenu"' in navbar
     assert b'<button class="nav-link dropdown-toggle" type="button" id="networksMenu"' in navbar
@@ -649,8 +657,333 @@ def test_manual_network_form_previews_and_saves_explicit_service_fields(tmp_path
             assert network.node_lookup_method is None
             assert network.max_dns_node_length == 7
             assert network.external_node_file == "/var/lib/asterisk/nodes"
+            assert network.source == "manual"
     finally:
         _dispose(sessions, settings.database)
+
+
+def test_manually_added_network_is_editable_and_deletion_is_blocked_while_referenced(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated",
+                        network_profiles_enabled=True)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    form = {key: ("true" if value else "false") if isinstance(value, bool) else str(value)
+            for key, value in _network_profile("manual.edit", "Editable network").items()}
+    assert client.post("/networks/manual", data={**form, "action": "commit"}).status_code == 302
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as db:
+            profile = db.query(Network).filter_by(stable_key="manual.edit").one()
+            profile_id = profile.id
+            node = db.query(Node).filter_by(node_number=1000).one()
+            node_id = node.id
+        overview = client.get("/networks")
+        assert b"Built in" in overview.data
+        assert b"Manual" in overview.data
+        assert f'href="/networks/{profile_id}/edit"'.encode() in overview.data
+        edit = client.get(f"/networks/{profile_id}/edit")
+        assert edit.status_code == 200
+        updated = client.post(f"/networks/{profile_id}/edit", data={
+            **form, "name": "Edited network", "http_registration_server": "updated.example.net",
+            "action": "commit",
+        })
+        assert updated.status_code == 302
+        with sessions.begin() as db:
+            profile = db.get(Network, profile_id)
+            assert profile.name == "Edited network"
+            assert profile.http_registration_server == "updated.example.net"
+            db.get(Node, node_id).network_id = profile_id
+        blocked = client.post(f"/networks/{profile_id}/delete")
+        assert blocked.status_code == 302
+        assert b"assigned to one or more nodes" in client.get(blocked.location).data
+        with sessions.begin() as db:
+            db.get(Node, node_id).network_id = None
+            db.add(Setting(key="advanced_node_networks", value="true"))
+            db.add(Setting(key="default_network_key", value="manual.edit"))
+        blocked_default = client.post(f"/networks/{profile_id}/delete")
+        assert b"default network" in client.get(blocked_default.location).data
+        with sessions.begin() as db:
+            db.get(Setting, "default_network_key").value = "allstarlink"
+            db.get(Setting, "advanced_node_networks").value = "false"
+            db.get(Setting, "default_network_key").value = "manual.edit"
+        still_blocked = client.post(f"/networks/{profile_id}/delete")
+        assert b"default network" in client.get(still_blocked.location).data
+        with sessions.begin() as db:
+            db.get(Setting, "default_network_key").value = "allstarlink"
+        removed = client.post(f"/networks/{profile_id}/delete")
+        assert removed.status_code == 302
+        with sessions() as db:
+            assert db.get(Network, profile_id) is None
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_form_conflicts_keep_the_node_configuration_in_the_app(monkeypatch, tmp_path):
+    from werkzeug.exceptions import Conflict
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions() as db:
+        node_id = db.query(Node).filter_by(node_number=1000).one().id
+    _dispose(sessions, settings.database)
+    monkeypatch.setattr("asterisk_node_manager.web._apply_usb_assignment_change",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                            Conflict("Choose Move instead.")))
+
+    response = client.post(f"/nodes/{node_id}/configuration", data={
+        "rxchannel": "SimpleUSB/1000", "hangtime": "6123",
+        "simpleusb_devstr": "hw:2,0", "usb_assignment_action": "swap",
+    })
+
+    assert response.status_code == 409
+    assert b"Asterisk Node Manager" in response.data
+    assert b"Choose Move instead." in response.data
+    assert b'name="hangtime" value="6123"' in response.data
+    assert b'aria-invalid="true"' in response.data
+    assert b'aria-describedby="usb-assignment-mode-error"' in response.data
+
+
+def test_peer_mapping_validation_stays_on_styled_form_and_preserves_input(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    response = client.post("/peers", data={
+        "action": "add", "node_id": "1234", "host": "not a valid host", "port": "4569",
+    })
+
+    assert response.status_code == 400
+    assert b"Asterisk Node Manager" in response.data
+    assert b"Enter an IPv4 address, IPv6 address, or DNS hostname" in response.data
+    assert b'value="not a valid host"' in response.data
+    assert b'value="4569"' in response.data
+    assert b'aria-invalid="true"' in response.data
+    assert b'aria-describedby="peer-add-host-error"' in response.data
+
+
+def test_duplicate_peer_add_preserves_submitted_values(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(PeerMapping(node_id="1234", host="192.0.2.4", port=4569))
+    response = client.post("/peers", data={
+        "action": "add", "node_id": "1234", "host": "node.example.net", "port": "4570",
+    })
+    assert response.status_code == 409
+    assert b'value="node.example.net"' in response.data
+    assert b'value="4570"' in response.data
+    assert b'aria-describedby="peer-add-node-id-error"' in response.data
+
+
+def test_duplicate_manual_network_shows_error_in_form_with_values_preserved(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated",
+                        network_profiles_enabled=True)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    form = {key: ("true" if value else "false") if isinstance(value, bool) else str(value)
+            for key, value in _network_profile("duplicate.key", "First name").items()}
+    assert client.post("/networks/manual", data={**form, "action": "commit"}).status_code == 302
+
+    response = client.post("/networks/manual", data={**form, "name": "Keep my value"})
+
+    assert response.status_code == 409
+    assert b"Asterisk Node Manager" in response.data
+    assert b"Import network to update an existing profile" in response.data
+    assert b'value="Keep my value"' in response.data
+    assert b'value="duplicate.key"' in response.data
+    assert b'aria-invalid="true"' in response.data
+
+
+def test_overview_has_narrow_stacked_node_cards_and_wizard_announces_step_state(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated",
+                        network_profiles_enabled=True)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    overview = client.get("/")
+    assert b"overview-node-table" in overview.data
+    assert b"overview-node-cards" in overview.data
+    css = client.get("/static/style.css")
+    assert b"@media (max-width: 767.98px)" in css.data
+    setup = client.get("/nodes/setup")
+    assert setup.status_code == 200
+    assert b"aria-current', 'step'" in setup.data
+    assert b"wizard-step-state" in setup.data
+
+
+def test_empty_configuration_preview_explains_there_are_no_differences(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    content = (settings.demo_output_directory / "rpt.conf").read_text()
+    response = client.post("/files/rpt.conf", data={"action": "preview", "content": content})
+    assert response.status_code == 200
+    assert b"No differences found" in response.data
+
+
+def test_rpt_editor_commit_preserves_previewed_comments_and_blank_lines(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    content = ((settings.demo_output_directory / "rpt.conf").read_text()
+               + "\n; preserved by UX review\n\n")
+    preview = client.post("/files/rpt.conf", data={"action": "preview", "content": content})
+    assert preview.status_code == 200
+    assert b"preserved by UX review" in preview.data
+    committed = client.post("/files/rpt.conf", data={
+        "action": "commit", "confirmed": "yes", "content": content,
+        "preview_hash": hashlib.sha256(content.encode()).hexdigest(),
+    })
+    assert committed.status_code == 302
+    generated = (settings.demo_output_directory / "rpt.conf").read_text()
+    assert "; preserved by UX review" in generated
+    assert "; preserved by UX review\n\n" in generated
+
+
+def test_configuration_history_records_only_actual_changes_and_skips_noop(tmp_path):
+    from asterisk_node_manager.configuration import node_config_values
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as db:
+            node = db.query(Node).filter_by(node_number=1000).one()
+            node_id = node.id
+            defaults = {row.key: row.value for row in db.query(ConfigValue).filter_by(
+                file_name="rpt.conf", section="node-main").all()}
+            previous = node_config_values(node, defaults)["hangtime"]
+            initial_count = db.query(Change).count()
+        changed_value = str(int(previous) + 1)
+        assert client.post(f"/nodes/{node_id}/configuration",
+                           data={"hangtime": changed_value}).status_code == 302
+        with sessions() as db:
+            change = db.query(Change).order_by(Change.revision.desc()).first()
+            assert change.details["changes"] == [{
+                "key": "hangtime", "old_value": str(previous),
+                "new_value": changed_value, "redacted": False,
+            }]
+            count_after_change = db.query(Change).count()
+        assert count_after_change == initial_count + 1
+        assert client.post(f"/nodes/{node_id}/configuration",
+                           data={"hangtime": changed_value}).status_code == 302
+        with sessions() as db:
+            assert db.query(Change).count() == count_after_change
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_configuration_history_redacts_secret_values():
+    from asterisk_node_manager.web import _configuration_changes, _editor_has_differences, _mask_secrets
+
+    assert _configuration_changes({"password": "old secret"}, {"password": "new secret"}) == [{
+        "key": "password", "old_value": "[redacted]", "new_value": "[redacted]", "redacted": True,
+    }]
+    assert _configuration_changes({"custom_field": "old"}, {"custom_field": "new"},
+                                  {"custom_field"}) == [{
+        "key": "custom_field", "old_value": "[redacted]",
+        "new_value": "[redacted]", "redacted": True,
+    }]
+    assert "[hidden]" in _mask_secrets(";password = old-secret\n#api_key=abc\n")
+    current = "[general]\npassword = old-secret\n"
+    assert not _editor_has_differences(current, "[general]\npassword = [hidden]\n")
+    assert not _editor_has_differences(current, "[general]\npassword=[hidden]\n")
+    assert _editor_has_differences(current, "[general]\n;password = [hidden]\n")
+    assert _editor_has_differences(current, "[general]\npassword = new-secret\n")
+    repeated_secrets = "[general]\npassword=active\npassword=example\n"
+    assert not _editor_has_differences(
+        repeated_secrets, "[general]\npassword=[hidden]\npassword=[hidden]\n")
+    assert not _editor_has_differences(
+        repeated_secrets, "[general]\npassword=active\npassword=[hidden]\n")
+    assert _editor_has_differences(
+        repeated_secrets, "[general]\npassword=[hidden]\n;password=[hidden]\n")
+    assert _mask_secrets(" " * 100_000) == " " * 100_000
+
+
+def test_unauthenticated_origin_error_does_not_render_usb_assignments(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    sessions = session_factory(settings.database)
+    with sessions() as db:
+        node_id = db.query(Node).filter_by(node_number=1000).one().id
+    response = client.post(f"/nodes/{node_id}/configuration", data={
+        "usb_assignment_action": "swap",
+    }, headers={"Origin": "http://attacker.invalid"})
+    assert response.status_code == 400
+    assert b"usb_assignment_action" not in response.data
+    assert b"USB radio device and live tuning" not in response.data
+
+
+def test_generator_keeps_hash_comments_inert_but_allows_includes(tmp_path):
+    from asterisk_node_manager.generate import render_database
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add_all([
+                CustomLine(file_name="rpt.conf", section="general", line_number=1000,
+                           content="#exec rm -rf /tmp/not-run"),
+                CustomLine(file_name="rpt.conf", section="general", line_number=1001,
+                           content="#include \"custom/example.conf\""),
+            ])
+        rendered = render_database(settings.database)["rpt.conf"].decode()
+        assert ";#exec rm -rf /tmp/not-run" in rendered
+        assert "#include \"custom/example.conf\"" in rendered
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_demo_reload_restores_saved_radio_tuning_values():
+    from pathlib import Path
+    from asterisk_node_manager.live_operations.tasks import LiveTaskQueue, TaskRequest
+
+    queue = LiveTaskQueue(Path("/unused"), demo_mode=True,
+                          demo_saved_values=lambda driver, device: {"rx": 510}
+                          if (driver, device) == ("simpleusb", "1000") else None)
+    queue._demo_values[("simpleusb", "1000")]["rx"] = 520
+    reload_task = TaskRequest("a" * 32, "demo", "simpleusb", "reload_driver",
+                              None, None, None, None)
+    read_task = TaskRequest("b" * 32, "demo", "simpleusb", "read_settings",
+                            1000, "1000", None, None)
+    assert "reloaded successfully" in queue._mock(reload_task)["output"]
+    assert "Rx Level currently set to 510" in queue._mock(read_task)["output"]
 
 
 def test_web_database_backup_and_restore_reverts_later_changes(tmp_path):

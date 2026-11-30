@@ -62,6 +62,20 @@ configuration reload or a full service restart.
 
 A named set of network-specific settings used to generate node configuration.
 
+### Built-in Network Profile
+
+A Network Profile supplied with the standard application configuration.
+
+### Manually Added Network Profile
+
+A Network Profile entered and managed directly by an administrator in the
+application.
+
+### Imported Network Profile
+
+A Network Profile supplied through a profile file and managed through that
+file rather than edited in the application.
+
 ### Default Network
 
 The installation-wide network profile used by nodes without a per-node

@@ -5,7 +5,7 @@
   <div><p class="text-uppercase text-primary fw-semibold small mb-1">Node {{ node_number }}</p><h1 class="h2 mb-1">{{ _('page_node_configuration') }}</h1><p class="text-body-secondary mb-0">{{ _('page_node_configuration_intro') }}</p></div>
   <a class="btn btn-outline-secondary" href="{{ url_for('index') }}">Back to nodes</a>
 </div>
-{% if errors %}<div class="alert alert-danger" role="alert">Some fields need attention. Correct the highlighted values and save again.</div>{% endif %}
+{% if errors %}<div class="alert alert-danger" role="alert">{{ errors.form or 'Some fields need attention. Correct the highlighted values and save again.' }}</div>{% endif %}
 <form method="post" action="{{ url_for('node_configuration', node_id=node_id) }}">
   <input type="hidden" name="advanced_view" value="yes">
   {% if usb_driver %}
@@ -18,17 +18,18 @@
     <div class="card-header bg-white py-3"><h2 class="h5 mb-0">USB radio device and live tuning</h2></div>
     <div class="card-body">
       {% if usb_conflicts %}<div class="alert alert-warning" role="alert">This radio assignment is also active on Node{% if usb_conflicts|length > 1 %}s{% endif %} {{ usb_conflicts|join(', ') }}. Existing assignments are left in place until an administrator resolves them.</div>{% endif %}
-      <div class="row g-3 align-items-end">
+      <div class="row g-3 align-items-start">
         <div class="col-md-8"><label class="form-label" for="usb-device-select">Discovered {{ 'SimpleUSB' if usb_driver == 'simpleusb' else 'USBRadio' }} device</label>
           <select class="form-select" id="usb-device-select" {% if not can_write %}disabled{% endif %}><option value="">Loading devices…</option></select>
           <div class="form-text" id="usb-device-status">Devices are read from the loaded Asterisk channel driver.</div>
         </div>
-        <div class="col-md-4"><button class="btn btn-outline-secondary" id="usb-device-refresh" type="button" {% if not can_write %}disabled{% endif %}>Refresh devices</button></div>
+        <div class="col-md-4 usb-device-refresh-col"><button class="btn btn-outline-secondary" id="usb-device-refresh" type="button" {% if not can_write %}disabled{% endif %}>Refresh devices</button></div>
       </div>
       <div class="row g-3 mt-1" id="usb-assignment-choice" hidden>
         <div class="col-md-8"><p class="mb-2" id="usb-assignment-message"></p>
           <label class="form-label" for="usb-assignment-mode">Assignment</label>
-          <select class="form-select" id="usb-assignment-mode"><option value="">Choose how to assign it</option><option value="move">Move it here; leave the source node unassigned</option><option value="swap">Swap devices with the source node</option></select>
+          <select class="form-select{% if errors.get('usb_assignment_action') %} is-invalid{% endif %}" id="usb-assignment-mode" {% if errors.get('usb_assignment_action') %}aria-invalid="true" aria-describedby="usb-assignment-mode-error"{% endif %}><option value="">Choose how to assign it</option><option value="move" {% if usb_assignment_action == 'move' %}selected{% endif %}>Move it here; leave the source node unassigned</option><option value="swap" {% if usb_assignment_action == 'swap' %}selected{% endif %}>Swap devices with the source node</option></select>
+          {% if errors.get('usb_assignment_action') %}<div class="invalid-feedback d-block" id="usb-assignment-mode-error">{{ errors.usb_assignment_action }}</div>{% endif %}
         </div>
       </div>
       <hr class="my-4">

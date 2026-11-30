@@ -278,7 +278,15 @@
       item.classList.toggle('text-bg-primary', i === current);
       item.classList.toggle('text-bg-success', i < current);
       item.classList.toggle('text-bg-secondary', i > current);
-      item.setAttribute('aria-current', i === current ? 'step' : 'false');
+      if (i === current) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+      item.querySelector('.wizard-step-state')?.remove();
+      if (i < current) {
+        const state = document.createElement('span');
+        state.className = 'visually-hidden wizard-step-state';
+        state.textContent = ' — completed';
+        item.append(state);
+      }
     });
     back.hidden = current === 0;
     next.hidden = current === steps.length - 1;
