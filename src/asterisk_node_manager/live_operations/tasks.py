@@ -133,7 +133,7 @@ class LiveTaskQueue:
     def submit_control(self, actor: str, operation: str, apply_generation: int | None,
                        baseline_uptime: int | None = None) -> dict:
         """Queue one registered Asterisk reload or restart action."""
-        if operation not in {"reload_config", "restart", "force_restart"}:
+        if operation not in {"reload_config", "reload_manager", "restart", "force_restart"}:
             raise OperationError("Choose a supported Asterisk control operation.")
         return self.submit(actor, "asterisk", operation, None, None, None, baseline_uptime,
                            apply_generation=apply_generation)
@@ -170,7 +170,7 @@ class LiveTaskQueue:
             try:
                 if self.demo_mode:
                     if task.driver == "asterisk" and task.operation in {
-                            "reload_config", "restart", "force_restart"}:
+                            "reload_config", "reload_manager", "restart", "force_restart"}:
                         result = {"output": "Simulated Asterisk control operation completed.",
                                   "simulated": True}
                     elif task.operation == "set_value" and task.expected_devstr is not None:
@@ -192,7 +192,7 @@ class LiveTaskQueue:
                     if task.driver == "asterisk" and task.operation == "query":
                         result = execute_asterisk_query(self.asterisk_socket, task.setting or "")
                     elif task.driver == "asterisk" and task.operation in {
-                            "reload_config", "restart", "force_restart"}:
+                            "reload_config", "reload_manager", "restart", "force_restart"}:
                         result = execute_asterisk_control(self.asterisk_socket, task.operation)
                     else:
                         result = execute_operation(self.asterisk_socket, task.driver, task.operation,

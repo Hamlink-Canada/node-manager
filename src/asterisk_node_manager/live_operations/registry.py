@@ -17,6 +17,7 @@ DRIVERS = {"simpleusb": SimpleUSBOperations, "usbradio": USBRadioOperations}
 OPERATIONS = {"list_devices", "discover_device", "discover_inventory", "read_settings", "read_signal", "set_value", "reload_driver"}
 ASTERISK_CONTROL_COMMANDS = {
     "reload_config": "core reload",
+    "reload_manager": "manager reload",
     "restart": "core restart gracefully",
     "force_restart": "core restart now",
 }
@@ -101,4 +102,4 @@ def execute_asterisk_control(asterisk_socket: Path, operation: str) -> dict[str,
     if command is None:
         raise OperationError("Choose a supported Asterisk control operation.")
     return {"output": AsteriskSocket(asterisk_socket).run(
-        command, allow_empty_response=operation == "reload_config")}
+        command, allow_empty_response=operation in {"reload_config", "reload_manager"})}

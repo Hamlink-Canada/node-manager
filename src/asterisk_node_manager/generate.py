@@ -165,6 +165,7 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
     output: dict[str, bytes] = {}
     with session_factory(database)() as session:
         settings = {row.key: row.value for row in session.scalars(select(Setting))}
+        private_network_mode = settings.get("private_network_mode", "false").lower() == "true"
         advanced_networks = (network_profiles_enabled
                              and settings.get("advanced_node_networks", "false").lower() == "true")
         default_key = (settings.get("default_network_key") or default_network
@@ -225,7 +226,9 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
         usb_values = []
         radio_values = []
         for node in nodes:
-            network = node.network if advanced_networks and node.network else default_profile
+            network = (node.network if advanced_networks and node.network else default_profile)
+            if private_network_mode:
+                network = None
             advanced = {value.key: value.value for value in rpt_values
                         if value.section == str(node.node_number)
                         and value.key not in node_config_values(node, node_defaults)}
@@ -246,6 +249,10 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 if profile["stats_enabled"] and profile["stats_post_url"]:
                     rpt_settings["statpost_url"] = profile["stats_post_url"]
                     rpt_settings["statpost_time"] = str(profile["stats_post_interval"])
+            if private_network_mode:
+                for key in ("statpost_url", "statpost_time", "node_lookup_method",
+                            "dns_node_domain", "max_dns_node_length", "extnodefile"):
+                    rpt_settings.pop(key, None)
             nodes_context.append({
                 "node_number": node.node_number, "name": node.name,
                 "enabled": node.enabled,
@@ -286,7 +293,7 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 custom = [line for line in custom_lines if line.file_name == filename]
                 values, custom = _expand_asterisk_templates(values, custom)
             if filename == "modules.conf":
-                http_registration_enabled_for_output = http_registration_enabled(
+                http_registration_enabled_for_output = not private_network_mode and http_registration_enabled(
                     node_profiles,
                     fallback_profiles=([network_fields(default_profile)]
                                        if not nodes and default_profile else []),
@@ -357,7 +364,8 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                 for line in custom_lines:
                     if not re.match(r"^\s*register\s*(?:=>|=)", line.content, re.IGNORECASE):
                         continue
-                    destination = _network_registration(line.content, node_profiles)
+                    destination = (None if private_network_mode else
+                                   _network_registration(line.content, node_profiles))
                     if destination is not None:
                         routed.append((line, destination))
                 custom = [line for line in custom if not any(line is source for source, _ in routed)]
@@ -366,8 +374,19 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                     if target_file == filename and content:
                         custom.append(SimpleNamespace(section=section, content=content,
                                                       line_number=source.line_number))
+                if private_network_mode:
+                    custom = [line for line in custom if not re.match(
+                        r"^\s*register\s*(?:=>|=)", line.content, re.IGNORECASE)]
             template_name = f"{filename}.j2"
             if filename == "rpt.conf":
+                if private_network_mode:
+                    private_keys = {"statpost_url", "statpost_time", "node_lookup_method",
+                                    "dns_node_domain", "max_dns_node_length", "extnodefile"}
+                    values = [value for value in values if value.key.lower() not in private_keys]
+                    custom = [line for line in custom if not re.match(
+                        r"^\s*(?:statpost_url|statpost_time|node_lookup_method|dns_node_domain|"
+                        r"max_dns_node_length|extnodefile)\s*(?:=>|=)",
+                        line.content, re.IGNORECASE)]
                 peer_ids = {mapping.node_id for mapping in peer_mappings}
                 # A managed Peer Mapping owns its [nodes] key and replaces any
                 # manually preserved value for the same registration Node ID.

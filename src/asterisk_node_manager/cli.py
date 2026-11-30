@@ -41,7 +41,8 @@ def _parser() -> argparse.ArgumentParser:
     backup.add_argument("path", type=Path)
     restore = commands.add_parser("restore", help="Restore SQLite database from a path")
     restore.add_argument("path", type=Path)
-    importer = commands.add_parser("import", help="Preview or import existing Asterisk configuration")
+    importer = commands.add_parser(
+        "import", help="Preview or import all .conf files, including manager.conf (not AstDB)")
     importer.add_argument("config_directory", type=Path)
     importer.add_argument("--commit", action="store_true", help="Commit the displayed import plan")
     writers = commands.add_parser("writers", help="Manage users who may change configuration through the web app")
@@ -293,7 +294,7 @@ def _import_config(path: Path, commit: bool, settings) -> int:
         print(f"Configuration directory not found: {path}", file=sys.stderr)
         return 2
     files = sorted(item for item in path.glob("*.conf") if item.is_file())
-    print(f"Import preview: {len(files)} configuration files found in {path}")
+    print(f"Import preview: {len(files)} .conf files found in {path}; AstDB is not imported")
     recognized = 0
     preserved = 0
     for item in files:
