@@ -15,7 +15,9 @@ Before creating a release tag or publishing a GitHub Release:
 2. Update `pyproject.toml` to the upstream release version.
 3. Add a top entry to `debian/changelog` whose package version is exactly the
    upstream version plus Debian revision `-1` (for example, `1.2.3-1` for tag
-   `v1.2.3`).
+   `v1.2.3`). For prerelease tags, replace the first hyphen with Debian's `~`
+   ordering marker (for example, tag `v1.2.3-rc.1` uses changelog version
+   `1.2.3~rc.1-1`). This lets the final `1.2.3-1` package upgrade the prerelease.
 4. Replace the placeholder maintainer name and email in `debian/control` and
    in the top `debian/changelog` entry with the approved project-owned contact.
    The release preflight rejects `.invalid` addresses.

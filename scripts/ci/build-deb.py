@@ -87,7 +87,8 @@ def validate_release(tag: str) -> str:
 
     version = tag.removeprefix("v")
     _, changelog_version, _ = changelog_header()
-    expected_changelog_version = f"{version}-1"
+    debian_upstream_version = version.replace("-", "~", 1)
+    expected_changelog_version = f"{debian_upstream_version}-1"
     if changelog_version != expected_changelog_version:
         fail(
             "debian/changelog version must match the release tag as "
@@ -99,7 +100,7 @@ def validate_release(tag: str) -> str:
             f"found {project_version()}"
         )
     validate_maintainer()
-    return version
+    return expected_changelog_version
 
 
 def debian_branch_slug(branch_name: str) -> str:
@@ -196,16 +197,16 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.command == "validate-release":
-        version = validate_release(args.tag)
-        print(f"Release metadata is ready for {version}")
+        debian_version = validate_release(args.tag)
+        print(f"Release metadata is ready for Debian version {debian_version}")
         return
 
     if args.command == "development":
         version, changelog_content = prepare_development_changelog(args.branch, args.sha)
         build_package(version, args.output.resolve(), changelog_content)
     else:
-        version = validate_release(args.tag)
-        build_package(version, args.output.resolve())
+        debian_version = validate_release(args.tag)
+        build_package(debian_version, args.output.resolve())
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ docker run --rm \
     apt-get install -y --no-install-recommends build-essential devscripts
     mk-build-deps --install --remove --tool "apt-get -y --no-install-recommends" debian/control
 
-    PYTHONPATH=/workspace/src python3 -c "from asterisk_node_manager.config import load_settings; settings = load_settings(); assert settings.port == 8765 and settings.database == '/var/lib/asterisk-node-manager/manager.sqlite3'; print('Runtime configuration smoke test passed with Debian Dynaconf')"
+    PYTHONPATH=/workspace/src python3 scripts/ci/smoke-debian-config.py
 
     case "$BUILD_MODE" in
       development)
