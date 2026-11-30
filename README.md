@@ -104,8 +104,17 @@ databases are not migrated; initialize a fresh database after upgrading.
 
 ## Packaging
 
-Build a wheel with python -m build. Debian packaging metadata and systemd
-units are under debian/ and packaging/systemd/.
+Build a wheel with `python -m build`. Debian packaging metadata and systemd
+units are under `debian/` and `packaging/systemd/`.
+
+GitHub Actions builds an `Architecture: all` Debian package on Debian 12
+(Bookworm). Branch pushes publish the latest package as an Actions artifact;
+deleting the branch removes its package artifacts. Publishing a GitHub Release
+attaches the versioned `.deb` and a `SHA256SUMS` file to that release. Before
+preparing a release, follow the checklist in `AGENTS.md`, including confirming
+runtime dependency availability on Debian 12 and 13. Use
+`scripts/ci/build-deb-in-bookworm.sh` to run the same Debian package build
+locally.
 
 ## Docker Compose
 
