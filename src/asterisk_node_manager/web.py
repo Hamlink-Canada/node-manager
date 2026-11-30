@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from functools import wraps
 from pathlib import Path
 
-from flask import Flask, abort, redirect, render_template, request, send_file, session, url_for
+from flask import Flask, abort, flash, redirect, render_template, request, send_file, session, url_for
 from flask import jsonify
 from flask_bootstrap import Bootstrap5
 from sqlalchemy import delete, func, select, update
@@ -373,9 +373,12 @@ def _ami_accounts(db) -> list[dict[str, object]]:
     permits_by_section: dict[str, list[str]] = {}
     for line in db.scalars(select(CustomLine).where(
             CustomLine.file_name == "manager.conf", CustomLine.is_deleted.is_(False))):
-        match = re.match(r"^\s*permit\s*(?:=>|=)\s*(.*?)\s*$", line.content, re.IGNORECASE)
-        if match:
-            permits_by_section.setdefault(line.section, []).append(match.group(1))
+        content = line.content.strip()
+        if content[:6].lower() == "permit":
+            value = content[6:].lstrip()
+            if value.startswith("=>") or value.startswith("="):
+                permits_by_section.setdefault(line.section, []).append(
+                    value[2:].strip() if value.startswith("=>") else value[1:].strip())
     accounts = []
     for username, values in sorted(_manager_values(db).items(), key=lambda item: item[0].lower()):
         if username.lower() == "general" or not any(
@@ -1136,7 +1139,9 @@ def create_app(settings: Settings | None = None) -> Flask:
                 CustomLine.file_name == "manager.conf", CustomLine.section == username,
                 CustomLine.is_default.is_(False))).all()
             for line in permit_lines:
-                if re.match(r"^\s*permit\s*(?:=>|=)", line.content, re.IGNORECASE):
+                content = line.content.strip()
+                if (content[:6].lower() == "permit"
+                        and content[6:].lstrip().startswith(("=>", "="))):
                     db.delete(line)
             for index, source_network in enumerate(normalized_permits):
                 db.add(CustomLine(file_name="manager.conf", section=username,

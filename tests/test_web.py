@@ -1690,3 +1690,93 @@ def test_web_shutdown_handler_exits_for_waitress_to_close(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         web._handle_shutdown(15, None)
     assert exc_info.value.code == 0
+
+
+def test_ami_accounts_are_remote_capable_and_secrets_are_shown_once(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    created = client.post("/ami/accounts", data={
+        "username": "remote-client", "read": ["system"], "write": ["command"],
+    }, follow_redirects=True)
+    assert created.status_code == 200
+    assert b"AMI secret for remote-client (shown once):" in created.data
+    assert b"High privilege" in created.data
+
+    manager_conf = (settings.demo_output_directory / "manager.conf").read_text()
+    assert "[remote-client]" in manager_conf
+    assert "read = system" in manager_conf
+    assert "write = command" in manager_conf
+
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            secret = session.scalar(select(CustomValue).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "remote-client",
+                CustomValue.key == "secret"))
+            assert secret is not None and secret.secret
+            assert session.get(Setting, "ami_apply_pending").value == "true"
+    finally:
+        _dispose(sessions, settings.database)
+
+    assert b"AMI secret for remote-client" not in client.get("/ami").data
+    rejected = client.post("/ami/listener", data={
+        "enabled": "yes", "port": "5038", "bindaddr": "192.0.2.20",
+    })
+    assert rejected.status_code == 409
+
+    updated = client.post("/ami/accounts/remote-client", data={
+        "read": ["system"], "write": ["all"], "permit": "192.0.2.0/24\n2001:db8::10",
+    })
+    assert updated.status_code == 302
+    enabled = client.post("/ami/listener", data={
+        "enabled": "yes", "port": "5038", "bindaddr": "192.0.2.20",
+    })
+    assert enabled.status_code == 302
+    manager_conf = (settings.demo_output_directory / "manager.conf").read_text()
+    assert "permit = 192.0.2.0/24" in manager_conf
+    assert "permit = 2001:db8::10/128" in manager_conf
+
+
+def test_blocklist_editor_validates_local_nodes_and_saves_reason(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    response = client.post("/blocklists/1000", data={
+        "remote_node_id": "12345", "reason": "Repeated nuisance calls",
+    })
+    assert response.status_code == 302
+    page = client.get("/blocklists")
+    assert page.status_code == 200
+    assert b"12345" in page.data and b"Repeated nuisance calls" in page.data
+
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            entries = json.loads(session.get(Setting, "denylist:1000").value)
+            assert entries == {"12345": "Repeated nuisance calls"}
+    finally:
+        _dispose(sessions, settings.database)
+
+    assert client.post("/blocklists/1000", data={
+        "remote_node_id": "not-a-node", "reason": "bad input",
+    }).status_code == 400
+    assert client.post("/blocklists/999999", data={
+        "remote_node_id": "12345", "reason": "unknown local node",
+    }).status_code == 404
+    removed = client.post("/blocklists/1000/12345/delete")
+    assert removed.status_code == 302
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            assert session.get(Setting, "denylist:1000") is None
+    finally:
+        _dispose(sessions, settings.database)

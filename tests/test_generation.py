@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from sqlalchemy import select
+
 from asterisk_node_manager.asterisk_config import parse_config
 from asterisk_node_manager.database import session_factory
 from asterisk_node_manager.generate import GENERATED_FILES, render_database
@@ -187,6 +189,36 @@ def test_unknown_default_network_preserves_registration(database):
         sessions.kw["bind"].dispose()
 
     assert "register => 4321:keepsecret@old.example.net" in files["iax.conf"].decode()
+
+
+def test_private_network_mode_omits_registration_and_lookup_but_keeps_peer_mappings(database):
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as session:
+            network = session.scalar(select(Network).where(Network.stable_key == "allstarlink"))
+            network.registration_method = "http"
+            network.http_registration_server = "register.example.net"
+            network.stats_enabled = True
+            network.stats_post_url = "https://stats.example.net/update"
+            network.node_lookup_method = "dns"
+            network.dns_node_domain = "nodes.example.net"
+            session.add(Setting(key="private_network_mode", value="true"))
+            session.add(Node(node_number=4321, name="Private node", rxchannel="Local/pseudo"))
+            session.add(CustomLine(file_name="iax.conf", section="general", line_number=0,
+                                   content="register => 4321:secret@old.example.net"))
+            session.add(PeerMapping(node_id="12345", host="radio.example.net", port=4570,
+                                    resolved_address="192.0.2.5"))
+        files = render_database(database)
+    finally:
+        sessions.kw["bind"].dispose()
+
+    rpt = files["rpt.conf"].decode()
+    assert "node_lookup_method =" not in rpt
+    assert "dns_node_domain =" not in rpt
+    assert "statpost_url =" not in rpt
+    assert "register => 4321:secret@" not in files["iax.conf"].decode()
+    assert "register => 4321:secret@" not in files["rpt_http_registrations.conf"].decode()
+    assert "12345 = radio@192.0.2.5:4570/12345,NONE" in rpt
 
 
 def test_echolink_module_override_replaces_the_default_noload(database):
