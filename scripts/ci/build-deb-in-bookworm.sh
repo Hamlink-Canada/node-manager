@@ -34,7 +34,7 @@ docker run --rm \
   debian:bookworm-slim \
   bash -euc '
     apt-get update
-    apt-get install -y --no-install-recommends build-essential devscripts
+    apt-get install -y --no-install-recommends build-essential devscripts equivs
     mk-build-deps --install --remove --tool "apt-get -y --no-install-recommends" debian/control
 
     PYTHONPATH=/workspace/src python3 scripts/ci/smoke-debian-config.py
