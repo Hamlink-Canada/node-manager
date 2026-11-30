@@ -2367,8 +2367,8 @@ def _safe_hash_comments(text: str) -> str:
     """Keep hash comments as comments; only Asterisk include directives stay active."""
     safe_lines = []
     for line in text.splitlines():
-        match = re.match(r"^(\s*)(.*)$", line)
-        indent, content = match.groups()
+        indent_length = len(line) - len(line.lstrip())
+        indent, content = line[:indent_length], line[indent_length:]
         if content.startswith("#") and not re.match(r"#(?:try)?include\b", content, re.IGNORECASE):
             line = f"{indent};{content}"
         safe_lines.append(line)

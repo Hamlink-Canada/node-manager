@@ -49,8 +49,8 @@ def section_header(section: str) -> str:
 
 def _safe_custom_comment(content: str) -> str:
     """Prevent preserved hash lines from becoming active Asterisk directives."""
-    match = re.match(r"^(\s*)(.*)$", content)
-    indent, body = match.groups()
+    indent_length = len(content) - len(content.lstrip())
+    indent, body = content[:indent_length], content[indent_length:]
     if body.startswith("#") and not re.match(r"#(?:try)?include\b", body, re.IGNORECASE):
         return f"{indent};{body}"
     return content
