@@ -918,7 +918,10 @@ def test_configuration_history_redacts_secret_values():
     assert "[hidden]" in _mask_secrets(";password = old-secret\n#api_key=abc\n")
     current = "[general]\npassword = old-secret\n"
     assert not _editor_has_differences(current, "[general]\npassword = [hidden]\n")
+    assert not _editor_has_differences(current, "[general]\npassword=[hidden]\n")
+    assert _editor_has_differences(current, "[general]\n;password = [hidden]\n")
     assert _editor_has_differences(current, "[general]\npassword = new-secret\n")
+    assert _mask_secrets(" " * 100_000) == " " * 100_000
 
 
 def test_unauthenticated_origin_error_does_not_render_usb_assignments(tmp_path):

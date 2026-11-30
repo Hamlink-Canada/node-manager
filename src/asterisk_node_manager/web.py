@@ -2284,27 +2284,61 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
 def _mask_secrets(text: str) -> str:
     masked = []
     for line in text.splitlines():
-        match = re.match(r"^(\s*)([;#]?\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
-        if match:
-            indent, comment, key, separator, value = match.groups()
-            if is_secret_key(key.strip()) and value.strip():
+        assignment = _parse_assignment_line(line)
+        if assignment is not None:
+            indent, comment, key, separator, value, _value_start = assignment
+            if is_secret_key(key) and value.strip():
                 line = f"{indent}{comment}{key} {separator} {SECRET_VALUE}"
         masked.append(line)
     return "\n".join(masked) + ("\n" if text.endswith("\n") else "")
+
+
+def _parse_assignment_line(line: str):
+    """Split a config assignment in one linear scan, including commented assignments."""
+    indent_length = len(line) - len(line.lstrip())
+    indent = line[:indent_length]
+    remainder = line[indent_length:]
+    comment = ""
+    if remainder.startswith((";", "#")):
+        comment = remainder[0]
+        remainder = remainder[1:]
+        whitespace_length = len(remainder) - len(remainder.lstrip())
+        comment += remainder[:whitespace_length]
+        remainder = remainder[whitespace_length:]
+    arrow_index = remainder.find("=>")
+    equal_index = remainder.find("=")
+    if arrow_index >= 0 and (equal_index < 0 or arrow_index <= equal_index):
+        separator, separator_index = "=>", arrow_index
+    elif equal_index >= 0:
+        separator, separator_index = "=", equal_index
+    else:
+        return None
+    key = remainder[:separator_index].rstrip()
+    value_start = separator_index + len(separator)
+    while value_start < len(remainder) and remainder[value_start].isspace():
+        value_start += 1
+    value = remainder[value_start:]
+    full_value_start = len(indent) + len(comment) + value_start
+    return indent, comment, key, separator, value, full_value_start
 
 
 def _editor_has_differences(current: str, candidate: str) -> bool:
     """Compare editor text while treating the displayed secret marker as unchanged."""
     current_sections = {}
     section = ""
+    normalized_current = []
     for line in current.splitlines():
         header = re.match(r"^\s*\[([^]]+)\]", line)
         if header:
             section = header.group(1)
+            normalized_current.append(line)
             continue
-        match = re.match(r"^(\s*[;#]?\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
-        if match and is_secret_key(match.group(2).strip()):
-            current_sections[(section, match.group(2).strip(), match.group(3))] = line
+        assignment = _parse_assignment_line(line)
+        if assignment and is_secret_key(assignment[2]):
+            indent, comment, key, separator, value, _value_start = assignment
+            current_sections[(section, key, separator)] = value
+            line = f"{indent}{comment}{key} {separator} {value}"
+        normalized_current.append(line)
     normalized = []
     section = ""
     for line in candidate.splitlines():
@@ -2313,13 +2347,20 @@ def _editor_has_differences(current: str, candidate: str) -> bool:
             section = header.group(1)
             normalized.append(line)
             continue
-        match = re.match(r"^(\s*[;#]?\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
-        key = match.group(2).strip() if match else ""
-        if match and is_secret_key(key) and match.group(4).strip() == SECRET_VALUE:
-            line = current_sections.get((section, key, match.group(3)), line)
+        assignment = _parse_assignment_line(line)
+        if assignment and is_secret_key(assignment[2]):
+            indent, comment, key, separator, value, value_start = assignment
+            if value.strip() == SECRET_VALUE:
+                old_value = current_sections.get((section, key, separator))
+                if old_value is not None:
+                    line = line[:value_start] + old_value
+                    assignment = _parse_assignment_line(line)
+                    indent, comment, key, separator, value, _value_start = assignment
+            line = f"{indent}{comment}{key} {separator} {value}"
         normalized.append(line)
+    normalized_current_text = "\n".join(normalized_current) + ("\n" if current.endswith("\n") else "")
     normalized_text = "\n".join(normalized) + ("\n" if candidate.endswith("\n") else "")
-    return current != normalized_text
+    return normalized_current_text != normalized_text
 
 
 def _safe_hash_comments(text: str) -> str:
