@@ -108,6 +108,12 @@ _FIELD_DEFINITIONS = (
 _BASIC_FIELDS = {"rxchannel", "duplex"}
 NODE_CONFIG_FIELDS = {field["key"]: field for field in _FIELD_DEFINITIONS
                       if field.get("file", "rpt.conf") == "rpt.conf"}
+NODE_SETTING_DEFAULTS = {}
+for _field in _FIELD_DEFINITIONS:
+    _interface = {"simpleusb.conf": "simpleusb", "usbradio.conf": "usbradio"}.get(
+        _field.get("file"))
+    _key = f"{_interface}_{_field['key']}" if _interface else _field["key"]
+    NODE_SETTING_DEFAULTS[_key] = str(_field.get("default", ""))
 
 
 def available_locales() -> tuple[str, ...]:

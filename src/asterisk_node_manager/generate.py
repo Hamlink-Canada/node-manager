@@ -432,25 +432,10 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                         *(value.section for value in values),
                     ]),
                     section_header=section_header)
-            output[filename] = _without_comments(content).encode("utf-8")
+            # Configuration editor previews count comments and blank lines as
+            # preserved input, so generated text must keep them intact.
+            output[filename] = content.encode("utf-8")
     return output
-
-
-def _without_comments(content: str) -> str:
-    """Remove full-line and inline Asterisk comments from rendered output."""
-    from .asterisk_config import _split_inline_comment
-
-    lines = []
-    for line in content.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith(";") or (stripped.startswith("#") and not
-                                         stripped.lower().startswith(("#include", "#tryinclude"))):
-            continue
-        if "=" in line or "=>" in line:
-            line, _comment = _split_inline_comment(line)
-        if line.strip():
-            lines.append(line.rstrip())
-    return "\n".join(lines) + ("\n" if lines else "")
 
 
 def hashes(files: dict[str, bytes]) -> dict[str, str]:

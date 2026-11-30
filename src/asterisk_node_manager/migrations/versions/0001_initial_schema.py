@@ -108,6 +108,7 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('stable_key', sa.String(length=120), nullable=False),
     sa.Column('name', sa.String(length=200), nullable=False),
+    sa.Column('source', sa.String(length=12), server_default='manual', nullable=False),
     sa.Column('schema_version', sa.Integer(), nullable=False),
     sa.Column('registration_method', sa.String(length=10), nullable=True),
     sa.Column('http_registration_server', sa.String(length=255), nullable=True),
@@ -241,6 +242,7 @@ def upgrade() -> None:
         "networks",
         sa.column("stable_key", sa.String),
         sa.column("name", sa.String),
+        sa.column("source", sa.String),
         sa.column("schema_version", sa.Integer),
         sa.column("registration_method", sa.String),
         sa.column("http_registration_server", sa.String),
@@ -257,6 +259,7 @@ def upgrade() -> None:
     op.bulk_insert(networks, [{
         "stable_key": "allstarlink",
         "name": "AllStarLink",
+        "source": "builtin",
         "schema_version": 2,
         "registration_method": "http",
         "http_registration_server": "register.allstarlink.org",

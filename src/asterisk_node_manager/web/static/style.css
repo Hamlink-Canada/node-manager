@@ -60,6 +60,28 @@ body {
   vertical-align: baseline;
 }
 
+.usb-device-refresh-col {
+  padding-top: 1.9rem;
+}
+
+.overview-node-cards {
+  display: none;
+}
+
+@media (max-width: 767.98px) {
+  .usb-device-refresh-col {
+    padding-top: 0;
+  }
+
+  .overview-node-table {
+    display: none;
+  }
+
+  .overview-node-cards {
+    display: block;
+  }
+}
+
 .wizard-choice {
   cursor: pointer;
   transition: border-color .15s ease, box-shadow .15s ease;

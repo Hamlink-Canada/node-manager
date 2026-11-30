@@ -47,7 +47,8 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
     assert "settings" not in node_columns
     network_columns = {column["name"] for column in inspector.get_columns("networks")}
     assert {"registration_method", "http_registration_server", "iax_registration_server",
-            "stats_enabled", "stats_post_url", "node_lookup_method", "dns_node_domain"} <= network_columns
+            "stats_enabled", "stats_post_url", "node_lookup_method", "dns_node_domain",
+            "source"} <= network_columns
     assert "config" not in network_columns
 
     with engine.connect() as connection:
@@ -58,6 +59,9 @@ def test_initial_migration_creates_current_schema_from_empty_database(tmp_path):
         )).one()
         assert allstar == ("http", "register.allstarlink.org",
                            "http://stats.allstarlink.org/uhandler", "dns", "nodes.allstarlink.org")
+        assert connection.execute(text(
+            "SELECT source FROM networks WHERE stable_key='allstarlink'"
+        )).scalar_one() == "builtin"
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0001_initial_schema"
     engine.dispose()
 

@@ -30,6 +30,7 @@ class Network(Base):
     id = Column(Integer, primary_key=True)
     stable_key = Column(String(120), unique=True, nullable=False)
     name = Column(String(200), nullable=False)
+    source = Column(String(12), nullable=False, default="manual", server_default="manual")
     schema_version = Column(Integer, nullable=False, default=2)
     registration_method = Column(String(10), nullable=True)
     http_registration_server = Column(String(255), nullable=True)

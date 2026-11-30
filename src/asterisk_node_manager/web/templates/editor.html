@@ -6,7 +6,7 @@
   <a class="btn btn-outline-secondary" href="{{ url_for('files') }}">All configuration files</a>
 </div>
 {% if error %}<div class="alert alert-danger" role="alert">{{ error }}</div>{% endif %}
-{% if preview %}<section class="card shadow-sm mb-4"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Preview changes</h2></div><div class="card-body"><p class="text-body-secondary">{{ preview.settings }} recognized settings and {{ preview.preserved }} preserved lines.</p><pre class="diff-output">{{ diff }}</pre></div></section>{% endif %}
+{% if preview %}<section class="card shadow-sm mb-4"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Preview changes</h2></div><div class="card-body"><p class="text-body-secondary">{{ preview.settings }} recognized settings and {{ preview.preserved }} preserved lines.</p>{% if diff %}<pre class="diff-output">{{ diff }}</pre>{% else %}<p class="mb-0" role="status">No differences found. The current configuration already matches this text.</p>{% endif %}</div></section>{% endif %}
 <section class="card shadow-sm"><div class="card-header bg-white py-3"><h2 class="h5 mb-0">Configuration text</h2></div><div class="card-body">
   <form method="post">
     <label class="visually-hidden" for="configuration-content">Configuration text</label>

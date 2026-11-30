@@ -99,10 +99,12 @@ def test_startup_profile_scan_inserts_and_updates_by_key_and_skips_invalid(tmp_p
             assert db.query(Network).count() == 2
             example = db.query(Network).filter_by(stable_key="example.net").one()
             assert example.http_registration_server == "register.example.net"
+            assert example.source == "imported"
             assert example.dns_node_domain == "nodes.example.net"
             allstar = db.query(Network).filter_by(stable_key="allstarlink").one()
             assert allstar.name == "Updated AllStarLink"
             assert allstar.http_registration_server == "updated.invalid"
+            assert allstar.source == "imported"
         (directory / "new-network.json").write_text(json.dumps(profile(
             "example.net", "Renamed Network", stats_enabled=True,
             stats_post_url="https://stats.example.net/update")))
