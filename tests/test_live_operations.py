@@ -358,6 +358,19 @@ def test_unseeded_demo_device_gets_complete_settings_and_resets_on_reload():
     assert "Tx B Level currently set to 500" in reset
 
 
+def test_demo_reload_restores_configured_devices_that_have_not_been_read_yet():
+    tasks = LiveTaskQueue(Path("unused"), demo_mode=True,
+                          demo_configured_devices=lambda driver: ["1988"] if driver == "simpleusb" else [],
+                          demo_saved_values=lambda driver, device: {"rx": 623}
+                          if (driver, device) == ("simpleusb", "1988") else None)
+    reload_task = TaskRequest("d" * 32, "demo", "simpleusb", "reload_driver", None,
+                              None, None, None)
+    read_task = TaskRequest("e" * 32, "demo", "simpleusb", "read_settings", 1988,
+                            "1988", None, None)
+    tasks._mock(reload_task)
+    assert "Rx Level currently set to 623" in tasks._mock(read_task)["output"]
+
+
 def test_named_asterisk_queries_are_fixed_and_read_only():
     cli = RecordingCLI()
 

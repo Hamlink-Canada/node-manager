@@ -47,6 +47,15 @@ def section_header(section: str) -> str:
     return f"[{plain_section}]"
 
 
+def _safe_custom_comment(content: str) -> str:
+    """Prevent preserved hash lines from becoming active Asterisk directives."""
+    match = re.match(r"^(\s*)(.*)$", content)
+    indent, body = match.groups()
+    if body.startswith("#") and not re.match(r"#(?:try)?include\b", body, re.IGNORECASE):
+        return f"{indent};{body}"
+    return content
+
+
 def _expand_asterisk_templates(values: list, custom: list) -> tuple[list, list]:
     """Materialize Asterisk section inheritance before rendering concrete sections."""
     all_sections = {item.section for item in [*values, *custom] if item.section}
@@ -172,6 +181,8 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
         custom_lines = list(session.scalars(select(CustomLine).order_by(
             CustomLine.file_name, CustomLine.section, CustomLine.line_number, CustomLine.id)))
         custom_lines = [line for line in custom_lines if not line.is_deleted]
+        custom_lines = [SimpleNamespace(**{**vars(line), "content": _safe_custom_comment(line.content)})
+                        for line in custom_lines]
         module_directives = list(session.scalars(select(ModuleDirective).order_by(
             ModuleDirective.section, ModuleDirective.line_number, ModuleDirective.id)))
         extension_rules = list(session.scalars(select(ExtensionRule).order_by(

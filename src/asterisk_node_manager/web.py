@@ -429,30 +429,48 @@ def create_app(settings: Settings | None = None) -> Flask:
             interface = node.simpleusb_settings if driver == "simpleusb" else node.usbradio_settings
             if interface is None:
                 return None
+            filename = "simpleusb.conf" if driver == "simpleusb" else "usbradio.conf"
+            effective = interface_config_values(interface, filename, _stored_defaults(db, filename))
             if driver == "simpleusb":
                 fields = {"rxmixerset": "rx", "txmixaset": "txa", "txmixbset": "txb"}
             else:
                 fields = {"rxmixerset": "rxlevel", "rxsquelchadj": "rxsquelch",
-                          "txmixaset": "txvoice", "txctcssadj": "txtone"}
+                          "txctcssadj": "txtone"}
             saved = {}
             for field, live_key in fields.items():
-                value = getattr(interface, field, None)
+                value = effective.get(field)
                 if value is not None:
                     try:
                         saved[live_key] = int(value)
                     except (TypeError, ValueError):
                         continue
-            if driver == "usbradio" and getattr(interface, "txmixbset", None) is not None:
-                try:
-                    saved["auxvoice"] = int(interface.txmixbset)
-                except (TypeError, ValueError):
-                    pass
+            if driver == "usbradio":
+                output_a, output_b = effective.get("txmixa", ""), effective.get("txmixb", "")
+                for live_key, target in (("txvoice", "voice"), ("auxvoice", "auxvoice")):
+                    match_a = output_a == target or (output_a == "composite" and target == "voice")
+                    match_b = output_b == target or (output_b == "composite" and target == "voice")
+                    if match_a == match_b:
+                        continue
+                    field = "txmixaset" if match_a else "txmixbset"
+                    try:
+                        saved[live_key] = int(effective[field])
+                    except (KeyError, TypeError, ValueError):
+                        pass
             return saved
+
+    def demo_configured_devices(driver: str) -> list[str]:
+        if not settings.demo_mode:
+            return []
+        prefix = "SimpleUSB/" if driver == "simpleusb" else "Radio/"
+        with sessions() as db:
+            return [str(number) for number in db.scalars(
+                select(Node.node_number).where(Node.rxchannel.like(f"{prefix}%")))]
 
     live_tasks = LiveTaskQueue(
         settings.asterisk_socket, demo_mode=settings.demo_mode,
         binding_validator=validate_live_task_binding,
         demo_saved_values=demo_saved_tuning if settings.demo_mode else None,
+        demo_configured_devices=demo_configured_devices if settings.demo_mode else None,
     )
     def complete_live_task(task, status: str) -> None:
         if task.driver == "asterisk" and task.operation == "reload_config" and status == "succeeded":
@@ -794,7 +812,8 @@ def create_app(settings: Settings | None = None) -> Flask:
                 peer_mappings = db.scalars(select(PeerMapping).order_by(PeerMapping.node_id)).all()
                 response = render_template("peers.html", peer_mappings=peer_mappings,
                     dns_refresh_interval=settings.dns_refresh_interval,
-                    peer_values={"node_id": "", "host": "", "port": ""},
+                    peer_values=({"node_id": "", "host": "", "port": ""} if old_node_id else
+                                 {key: request.form.get(key, "") for key in ("node_id", "host", "port")}),
                     peer_errors={"node_id": conflict}, editing_node_id=old_node_id,
                     peer_edit_values={key: request.form.get(key, "")
                                       for key in ("node_id", "host", "port")})
@@ -1462,10 +1481,8 @@ def create_app(settings: Settings | None = None) -> Flask:
             if network is None or network.source != "manual":
                 abort(404)
             stored_settings = {row.key: row.value for row in db.scalars(select(Setting))}
-            default_key = (stored_settings.get("default_network_key") or settings.default_network
-                           if stored_settings.get("advanced_node_networks") == "true"
-                           else settings.default_network)
-            if network.stable_key == default_key:
+            default_keys = {settings.default_network, stored_settings.get("default_network_key")}
+            if network.stable_key in default_keys:
                 return redirect(url_for("networks_page", error="This profile is the default network. Select a different default before removing it."))
             if db.scalar(select(Node.id).where(Node.network_id == network.id).limit(1)) is not None:
                 return redirect(url_for("networks_page", error="This profile is assigned to one or more nodes. Change those assignments before removing it."))
@@ -1561,7 +1578,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                    preview=None, error=None, can_write=current_user() in writers())
         if current_user() not in writers():
             abort(403)
-        content = request.form.get("content", "")
+        content = _safe_hash_comments(request.form.get("content", ""))
         values, preserved = parse_config(filename, content)
         if filename == "iax.conf":
             submitted_port = next((value for section, entries in values.items()
@@ -1586,6 +1603,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             preview_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
             return render_template("editor.html", filename=filename, content=content,
                                    preview=summary, diff=diff, preview_hash=preview_hash,
+                                   has_differences=_editor_has_differences(current, content),
                                    error=None, can_write=True)
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
         if (request.form.get("action") != "commit" or request.form.get("confirmed") != "yes"
@@ -1850,6 +1868,8 @@ def create_app(settings: Settings | None = None) -> Flask:
         if request.method != "POST" or error.code not in {400, 409}:
             return error
         if endpoint == "node_configuration":
+            if current_user() is None:
+                return error
             node_id = request.view_args.get("node_id") if request.view_args else None
             with sessions() as db:
                 node = db.get(Node, node_id) if node_id is not None else None
@@ -1869,7 +1889,8 @@ def create_app(settings: Settings | None = None) -> Flask:
                 node_number=node_number, node_name=node_name,
                 groups=[group for group in groups if not group["advanced"]],
                 advanced_groups=[group for group in groups if group["advanced"]],
-                advanced_view=request.form.get("advanced_view") == "yes", can_write=True,
+                advanced_view=request.form.get("advanced_view") == "yes",
+                can_write=current_user() in writers(),
                 errors={"form": error.description, "usb_assignment_action": error.description},
                 usb_driver=driver, usb_inventory_token=request.form.get("usb_inventory_token", ""),
                 usb_assignment_action=request.form.get("usb_assignment_action", ""),
@@ -1878,10 +1899,12 @@ def create_app(settings: Settings | None = None) -> Flask:
                 usb_serial=request.form.get(prefix + "serial", "") if driver else "",
                 usb_conflicts=conflicts.get(driver, []), usb_assignments=assignments.get(driver, [])), error.code
         if endpoint == "edit_file":
+            if current_user() is None:
+                return error
             filename = request.view_args.get("filename") if request.view_args else ""
             return render_template("editor.html", filename=filename,
                 content=request.form.get("content", ""), preview=None, error=error.description,
-                can_write=True), error.code
+                can_write=current_user() in writers()), error.code
         return error
 
     return app
@@ -2261,13 +2284,54 @@ def _save_config_file(db, filename: str, values: dict, preserved: dict) -> None:
 def _mask_secrets(text: str) -> str:
     masked = []
     for line in text.splitlines():
-        match = re.match(r"^(\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
-        if match and not line.lstrip().startswith((";", "#")):
-            indent, key, separator, value = match.groups()
+        match = re.match(r"^(\s*)([;#]?\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
+        if match:
+            indent, comment, key, separator, value = match.groups()
             if is_secret_key(key.strip()) and value.strip():
-                line = f"{indent}{key} {separator} {SECRET_VALUE}"
+                line = f"{indent}{comment}{key} {separator} {SECRET_VALUE}"
         masked.append(line)
     return "\n".join(masked) + ("\n" if text.endswith("\n") else "")
+
+
+def _editor_has_differences(current: str, candidate: str) -> bool:
+    """Compare editor text while treating the displayed secret marker as unchanged."""
+    current_sections = {}
+    section = ""
+    for line in current.splitlines():
+        header = re.match(r"^\s*\[([^]]+)\]", line)
+        if header:
+            section = header.group(1)
+            continue
+        match = re.match(r"^(\s*[;#]?\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
+        if match and is_secret_key(match.group(2).strip()):
+            current_sections[(section, match.group(2).strip(), match.group(3))] = line
+    normalized = []
+    section = ""
+    for line in candidate.splitlines():
+        header = re.match(r"^\s*\[([^]]+)\]", line)
+        if header:
+            section = header.group(1)
+            normalized.append(line)
+            continue
+        match = re.match(r"^(\s*[;#]?\s*)(.*?)\s*(=>|=)\s*(.*)$", line)
+        key = match.group(2).strip() if match else ""
+        if match and is_secret_key(key) and match.group(4).strip() == SECRET_VALUE:
+            line = current_sections.get((section, key, match.group(3)), line)
+        normalized.append(line)
+    normalized_text = "\n".join(normalized) + ("\n" if candidate.endswith("\n") else "")
+    return current != normalized_text
+
+
+def _safe_hash_comments(text: str) -> str:
+    """Keep hash comments as comments; only Asterisk include directives stay active."""
+    safe_lines = []
+    for line in text.splitlines():
+        match = re.match(r"^(\s*)(.*)$", line)
+        indent, content = match.groups()
+        if content.startswith("#") and not re.match(r"#(?:try)?include\b", content, re.IGNORECASE):
+            line = f"{indent};{content}"
+        safe_lines.append(line)
+    return "\n".join(safe_lines) + ("\n" if text.endswith("\n") else "")
 
 
 def _set_custom_value(db, filename: str, section: str, key: str, value: str) -> None:

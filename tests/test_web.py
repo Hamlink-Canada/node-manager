@@ -707,6 +707,12 @@ def test_manually_added_network_is_editable_and_deletion_is_blocked_while_refere
         assert b"default network" in client.get(blocked_default.location).data
         with sessions.begin() as db:
             db.get(Setting, "default_network_key").value = "allstarlink"
+            db.get(Setting, "advanced_node_networks").value = "false"
+            db.get(Setting, "default_network_key").value = "manual.edit"
+        still_blocked = client.post(f"/networks/{profile_id}/delete")
+        assert b"default network" in client.get(still_blocked.location).data
+        with sessions.begin() as db:
+            db.get(Setting, "default_network_key").value = "allstarlink"
         removed = client.post(f"/networks/{profile_id}/delete")
         assert removed.status_code == 302
         with sessions() as db:
@@ -741,6 +747,8 @@ def test_form_conflicts_keep_the_node_configuration_in_the_app(monkeypatch, tmp_
     assert b"Asterisk Node Manager" in response.data
     assert b"Choose Move instead." in response.data
     assert b'name="hangtime" value="6123"' in response.data
+    assert b'aria-invalid="true"' in response.data
+    assert b'aria-describedby="usb-assignment-mode-error"' in response.data
 
 
 def test_peer_mapping_validation_stays_on_styled_form_and_preserves_input(tmp_path):
@@ -760,6 +768,27 @@ def test_peer_mapping_validation_stays_on_styled_form_and_preserves_input(tmp_pa
     assert b"Enter an IPv4 address, IPv6 address, or DNS hostname" in response.data
     assert b'value="not a valid host"' in response.data
     assert b'value="4569"' in response.data
+    assert b'aria-invalid="true"' in response.data
+    assert b'aria-describedby="peer-add-host-error"' in response.data
+
+
+def test_duplicate_peer_add_preserves_submitted_values(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(PeerMapping(node_id="1234", host="192.0.2.4", port=4569))
+    response = client.post("/peers", data={
+        "action": "add", "node_id": "1234", "host": "node.example.net", "port": "4570",
+    })
+    assert response.status_code == 409
+    assert b'value="node.example.net"' in response.data
+    assert b'value="4570"' in response.data
+    assert b'aria-describedby="peer-add-node-id-error"' in response.data
 
 
 def test_duplicate_manual_network_shows_error_in_form_with_values_preserved(tmp_path):
@@ -781,6 +810,7 @@ def test_duplicate_manual_network_shows_error_in_form_with_values_preserved(tmp_
     assert b"Import network to update an existing profile" in response.data
     assert b'value="Keep my value"' in response.data
     assert b'value="duplicate.key"' in response.data
+    assert b'aria-invalid="true"' in response.data
 
 
 def test_overview_has_narrow_stacked_node_cards_and_wizard_announces_step_state(tmp_path):
@@ -875,7 +905,7 @@ def test_configuration_history_records_only_actual_changes_and_skips_noop(tmp_pa
 
 
 def test_configuration_history_redacts_secret_values():
-    from asterisk_node_manager.web import _configuration_changes
+    from asterisk_node_manager.web import _configuration_changes, _editor_has_differences, _mask_secrets
 
     assert _configuration_changes({"password": "old secret"}, {"password": "new secret"}) == [{
         "key": "password", "old_value": "[redacted]", "new_value": "[redacted]", "redacted": True,
@@ -885,6 +915,49 @@ def test_configuration_history_redacts_secret_values():
         "key": "custom_field", "old_value": "[redacted]",
         "new_value": "[redacted]", "redacted": True,
     }]
+    assert "[hidden]" in _mask_secrets(";password = old-secret\n#api_key=abc\n")
+    current = "[general]\npassword = old-secret\n"
+    assert not _editor_has_differences(current, "[general]\npassword = [hidden]\n")
+    assert _editor_has_differences(current, "[general]\npassword = new-secret\n")
+
+
+def test_unauthenticated_origin_error_does_not_render_usb_assignments(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    sessions = session_factory(settings.database)
+    with sessions() as db:
+        node_id = db.query(Node).filter_by(node_number=1000).one().id
+    response = client.post(f"/nodes/{node_id}/configuration", data={
+        "usb_assignment_action": "swap",
+    }, headers={"Origin": "http://attacker.invalid"})
+    assert response.status_code == 400
+    assert b"usb_assignment_action" not in response.data
+    assert b"USB radio device and live tuning" not in response.data
+
+
+def test_generator_keeps_hash_comments_inert_but_allows_includes(tmp_path):
+    from asterisk_node_manager.generate import render_database
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add_all([
+                CustomLine(file_name="rpt.conf", section="general", line_number=1000,
+                           content="#exec rm -rf /tmp/not-run"),
+                CustomLine(file_name="rpt.conf", section="general", line_number=1001,
+                           content="#include \"custom/example.conf\""),
+            ])
+        rendered = render_database(settings.database)["rpt.conf"].decode()
+        assert ";#exec rm -rf /tmp/not-run" in rendered
+        assert "#include \"custom/example.conf\"" in rendered
+    finally:
+        _dispose(sessions, settings.database)
 
 
 def test_demo_reload_restores_saved_radio_tuning_values():

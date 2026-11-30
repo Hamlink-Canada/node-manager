@@ -28,8 +28,8 @@
       <div class="row g-3 mt-1" id="usb-assignment-choice" hidden>
         <div class="col-md-8"><p class="mb-2" id="usb-assignment-message"></p>
           <label class="form-label" for="usb-assignment-mode">Assignment</label>
-          <select class="form-select{% if errors.get('usb_assignment_action') %} is-invalid{% endif %}" id="usb-assignment-mode"><option value="">Choose how to assign it</option><option value="move" {% if usb_assignment_action == 'move' %}selected{% endif %}>Move it here; leave the source node unassigned</option><option value="swap" {% if usb_assignment_action == 'swap' %}selected{% endif %}>Swap devices with the source node</option></select>
-          {% if errors.get('usb_assignment_action') %}<div class="invalid-feedback d-block">{{ errors.usb_assignment_action }}</div>{% endif %}
+          <select class="form-select{% if errors.get('usb_assignment_action') %} is-invalid{% endif %}" id="usb-assignment-mode" {% if errors.get('usb_assignment_action') %}aria-invalid="true" aria-describedby="usb-assignment-mode-error"{% endif %}><option value="">Choose how to assign it</option><option value="move" {% if usb_assignment_action == 'move' %}selected{% endif %}>Move it here; leave the source node unassigned</option><option value="swap" {% if usb_assignment_action == 'swap' %}selected{% endif %}>Swap devices with the source node</option></select>
+          {% if errors.get('usb_assignment_action') %}<div class="invalid-feedback d-block" id="usb-assignment-mode-error">{{ errors.usb_assignment_action }}</div>{% endif %}
         </div>
       </div>
       <hr class="my-4">
