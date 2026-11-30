@@ -2,7 +2,7 @@ from asterisk_node_manager import cli
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import session_factory
 from asterisk_node_manager.configuration import node_config_values
-from asterisk_node_manager.models import CustomValue, Node, PeerMapping
+from asterisk_node_manager.models import CustomLine, CustomValue, Node, PeerMapping
 from asterisk_node_manager.generate import render_database
 import pytest
 from asterisk_node_manager.migrate import upgrade_database
@@ -46,6 +46,41 @@ def test_import_commit_maps_known_fields_and_regenerates(monkeypatch, tmp_path):
             assert session.query(CustomValue).filter_by(
                 file_name="rpt.conf", section="1234", key="customoption").one().value == "kept"
         assert "customoption = kept" in render_database(settings.database)["rpt.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+
+def test_import_commit_includes_manager_accounts_and_repeated_source_permits(monkeypatch, tmp_path):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / "manager.conf").write_text(
+        "[general]\nenabled=yes\nport=5038\nbindaddr=0.0.0.0\n"
+        "[remote-client]\nsecret=keep-this-secret\nread=system\nwrite=command\n"
+        "permit=192.0.2.10/32\npermit=2001:db8::10/128\n"
+    )
+    (source / "custom-extra.conf").write_text("[general]\ncustom-option=preserved\n")
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *args: None)
+
+    assert cli._import_config(source, True, settings) == 0
+
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            secret = session.query(CustomValue).filter_by(
+                file_name="manager.conf", section="remote-client", key="secret").one()
+            assert secret.value == "keep-this-secret"
+            assert secret.secret is True
+            extra_lines = session.query(CustomLine).filter_by(
+                file_name="custom-extra.conf", section="general").all()
+            assert any(line.content == "custom-option=preserved" for line in extra_lines)
+        manager = render_database(settings.database)["manager.conf"].decode()
+        assert "[remote-client]" in manager
+        assert "secret = keep-this-secret" in manager
+        assert "permit=192.0.2.10/32" in manager
+        assert "permit=2001:db8::10/128" in manager
+        assert "bindaddr = 0.0.0.0" in manager
     finally:
         sessions.kw["bind"].dispose()
 
