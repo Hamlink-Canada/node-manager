@@ -3,7 +3,7 @@ name: checks
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*', '[0-9]*']
   pull_request:
   release:
     types: [published]
@@ -101,3 +101,93 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           provenance: true
+
+  debian-package-development:
+    if: github.event_name == 'push' && github.ref_type == 'branch'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Debian package on Debian 12
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/node-manager-deb"
+          scripts/ci/build-deb-in-bookworm.sh development "$BRANCH_NAME" "$COMMIT_SHA" "$RUNNER_TEMP/node-manager-deb"
+      - id: artifact
+        name: Name branch package artifact
+        env:
+          BRANCH_NAME: ${{ github.ref_name }}
+        run: echo "name=$(scripts/ci/development-package-artifact-name.sh "$BRANCH_NAME")" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/node-manager-deb/*.deb
+          if-no-files-found: error
+      - name: Remove older package artifacts for this branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_NAME: ${{ steps.artifact.outputs.name }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          export ARTIFACT_NAME CURRENT_RUN_ID
+          artifact_ids=$(gh api --paginate --jq '.artifacts[] | select(.name == env.ARTIFACT_NAME) | select((.workflow_run.id | tostring) != env.CURRENT_RUN_ID) | .id' \
+            "/repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100")
+          if [ -z "$artifact_ids" ]; then
+            echo "No older package artifacts found for $ARTIFACT_NAME"
+            exit 0
+          fi
+          while IFS= read -r artifact_id; do
+            [ -n "$artifact_id" ] || continue
+            gh api --method DELETE "/repos/${GITHUB_REPOSITORY}/actions/artifacts/$artifact_id"
+          done <<< "$artifact_ids"
+
+  debian-package-tag-preflight:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Check release version and package metadata
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/ci/build-deb.py validate-release --tag "$RELEASE_TAG"
+
+  debian-package-release:
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Debian package on Debian 12
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/node-manager-deb"
+          scripts/ci/build-deb-in-bookworm.sh release "$RELEASE_TAG" "$RUNNER_TEMP/node-manager-deb"
+      - name: Create package checksum file
+        run: |
+          cd "$RUNNER_TEMP/node-manager-deb"
+          sha256sum ./*.deb > SHA256SUMS
+      - name: Attach package and checksum to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP"/node-manager-deb/*.deb "$RUNNER_TEMP/node-manager-deb/SHA256SUMS" --clobber
