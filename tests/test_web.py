@@ -1792,8 +1792,9 @@ def test_ami_accounts_are_remote_capable_and_secrets_are_shown_once(tmp_path):
     assert cleared.status_code == 302
     manager_conf = (settings.demo_output_directory / "manager.conf").read_text()
     assert "permit = " not in manager_conf
-    assert "deny = 0.0.0.0/0.0.0.0" not in manager_conf
-    assert "deny = ::/0" not in manager_conf
+    remote_client_section = manager_conf.split("[remote-client]", 1)[1].split("\n[", 1)[0]
+    assert "deny = 0.0.0.0/0.0.0.0" not in remote_client_section
+    assert "deny = ::/0" not in remote_client_section
 
 
 def test_ami_reload_only_clears_the_generation_it_captured(tmp_path):
@@ -1831,7 +1832,11 @@ def test_ami_pending_is_acknowledged_only_when_runtime_readback_matches(tmp_path
     sessions = session_factory(settings.database)
     try:
         with sessions.begin() as db:
-            db.add(CustomValue(file_name="manager.conf", section="remote-client", key="secret",
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="read",
+                               value="none", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="write",
+                               value="none", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="remote-client(defaults)", key="secret",
                                value="secret", secret=True))
             _mark_ami_apply_pending(db)
         settings_output = "Manager (AMI): yes\nTCP Bindaddress: 127.0.0.1:5038\n"
@@ -1842,10 +1847,53 @@ def test_ami_pending_is_acknowledged_only_when_runtime_readback_matches(tmp_path
                 pass
 
             def run(self, command):
+                nonlocal users_output
+                if command == "manager show users":
+                    return users_output
+                if command == "manager show user remote-client":
+                    return "secret: <Set>\nread perm: <none>\nwrite perm: <none>\n"
                 return settings_output if command == "manager show settings" else users_output
 
+        class FakeListenerSocket:
+            ready = True
+
+            def __init__(self, *_args):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def connect(self, _address):
+                if not self.ready:
+                    raise OSError("listener failed to bind")
+
+            def recv(self, _size):
+                return b"Asterisk Call Manager/5.0\r\n"
+
         monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+        monkeypatch.setattr(web.socket, "socket", FakeListenerSocket)
+        users_output = ("\nusername\n--------\nremote-client\n"
+                        "__node_manager_apply_1\n-------------------\n2 manager users configured.\n")
         assert _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        FakeListenerSocket.ready = False
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        FakeListenerSocket.ready = True
+        original_run = FakeAsteriskSocket.run
+
+        def stale_permissions(self, command):
+            if command == "manager show user remote-client":
+                return "secret: <Set>\nread perm: system\nwrite perm: <none>\n"
+            return original_run(self, command)
+
+        monkeypatch.setattr(FakeAsteriskSocket, "run", stale_permissions)
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        monkeypatch.setattr(FakeAsteriskSocket, "run", original_run)
         users_output = "There are no manager users.\n"
         assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
         assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 2)
@@ -1930,6 +1978,8 @@ def test_deleted_node_keeps_failed_blocklist_cleanup_retryable(tmp_path, monkeyp
             calls.append(command)
             if len(calls) == 1:
                 raise OperationError("socket unavailable")
+            if command.startswith("database get"):
+                return "Database entry not found."
 
     monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
     removed = client.post(f"/nodes/{node_id}/delete", follow_redirects=True)
@@ -2020,15 +2070,21 @@ def test_pending_blocklist_change_survives_failed_asterisk_update_and_retries(da
         with sessions.begin() as db:
             db.add(Setting(key="denylist_pending:4321:12345", value='{"action": "put"}'))
         calls = []
+        db_value = None
 
         class FakeAsteriskSocket:
             def __init__(self, path):
                 self.path = path
 
             def run(self, command):
+                nonlocal db_value
                 calls.append(command)
                 if len(calls) == 1:
                     raise OperationError("socket disconnected after sending the command")
+                if command.startswith("database put"):
+                    db_value = "blocked"
+                    return "Updated database successfully"
+                return f"Value: {db_value}" if db_value else "Database entry not found."
 
         monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
         error = web._apply_blocklist_change(database, Path("/tmp/asterisk.ctl"), False,
@@ -2039,8 +2095,37 @@ def test_pending_blocklist_change_survives_failed_asterisk_update_and_retries(da
 
         assert web._apply_blocklist_change(database, Path("/tmp/asterisk.ctl"), False,
                                            4321, "12345", "put") is None
-        assert calls == ["database put denylist 4321/12345 blocked"] * 2
+        assert calls == [
+            "database put denylist 4321/12345 blocked",
+            "database put denylist 4321/12345 blocked",
+            "database get denylist 4321/12345",
+        ]
         with sessions() as db:
             assert db.get(Setting, "denylist_pending:4321:12345") is None
+    finally:
+        _dispose(sessions, database)
+
+
+def test_blocklist_pending_is_kept_when_astdb_readback_does_not_match(database, monkeypatch):
+    from asterisk_node_manager import web
+
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist_pending:4321:12345", value='{"action": "put"}'))
+
+        class FakeAsteriskSocket:
+            def __init__(self, _path):
+                pass
+
+            def run(self, _command):
+                return "Updated database successfully" if _command.startswith("database put") else "Database entry not found."
+
+        monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+        error = web._apply_blocklist_change(database, Path("/tmp/asterisk.ctl"), False,
+                                            4321, "12345", "put")
+        assert error == "Asterisk did not confirm the blocklist value."
+        with sessions() as db:
+            assert db.get(Setting, "denylist_pending:4321:12345") is not None
     finally:
         _dispose(sessions, database)

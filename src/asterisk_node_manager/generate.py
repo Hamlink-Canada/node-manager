@@ -23,6 +23,16 @@ GENERATED_FILES = ("rpt.conf", "iax.conf", "extensions.conf", "modules.conf",
                    "manager.conf", "echolink.conf", "usbradio.conf",
                    "simpleusb.conf", "voter.conf", "savenode.conf",
                    "rpt_http_registrations.conf")
+AMI_APPLY_MARKER_PREFIX = "__node_manager_apply_"
+
+
+def ami_apply_marker_section(generation: int, existing_sections) -> str:
+    """Choose a marker name not used by a database-owned manager.conf section."""
+    normalized = {re.sub(r"\([^()]*\)$", "", section) for section in existing_sections}
+    candidate = f"{AMI_APPLY_MARKER_PREFIX}{generation}"
+    while candidate in normalized:
+        candidate += "_"
+    return candidate
 
 
 def effective_iax_bind_port(session) -> str:
@@ -293,6 +303,25 @@ def render_database(database: str | Path, *, network_profiles_enabled: bool = Fa
                           for key, value in entries.items()]
                 custom = [line for line in custom_lines if line.file_name == filename]
                 values, custom = _expand_asterisk_templates(values, custom)
+                if filename == "manager.conf":
+                    try:
+                        pending = json.loads(settings.get("ami_apply_pending", "{}"))
+                        generation = int(pending.get("generation", 0))
+                    except (TypeError, ValueError, json.JSONDecodeError, AttributeError):
+                        generation = 0
+                    if generation > 0:
+                        marker_section = ami_apply_marker_section(
+                            generation, {row.section for row in [*values, *custom]})
+                        values.extend(SimpleNamespace(file_name=filename, section=marker_section,
+                                                      key=key, value=value, secret=False)
+                                      for key, value in (("secret", f"node-manager-{generation}"),
+                                                         ("read", "none"), ("write", "none")))
+                        custom.extend((
+                            SimpleNamespace(section=marker_section,
+                                            content="deny = 0.0.0.0/0.0.0.0", line_number=0),
+                            SimpleNamespace(section=marker_section, content="deny = ::/0",
+                                            line_number=1),
+                        ))
             if filename == "modules.conf":
                 http_registration_enabled_for_output = not private_network_mode and http_registration_enabled(
                     node_profiles,

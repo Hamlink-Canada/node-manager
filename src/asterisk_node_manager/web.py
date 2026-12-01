@@ -22,6 +22,7 @@ from collections import Counter
 from urllib.parse import urlsplit
 from functools import wraps
 from pathlib import Path
+from types import SimpleNamespace
 
 from flask import Flask, abort, flash, make_response, redirect, render_template, request, send_file, session, url_for
 from flask import jsonify
@@ -38,8 +39,8 @@ from .database import (acquire_database_write_lock, database_exists, database_wr
                        is_memory_database, release_database_write_lock, restore_sqlite_snapshot,
                        session_factory, sqlite_snapshot)
 from .asterisk_config import SECRET_VALUE, is_asterisk_include, is_secret_key, parse_config
-from .generate import (GENERATED_FILES, effective_iax_bind_port, http_registration_enabled,
-                       render_database)
+from .generate import (GENERATED_FILES, _expand_asterisk_templates, ami_apply_marker_section,
+                       effective_iax_bind_port, http_registration_enabled, render_database)
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node, Setting,
                      ModuleDirective, PeerMapping, SimpleUSBSettings, USBRadioSettings)
 from .structured_config import (parse_extension_rule, parse_module_directive,
@@ -385,7 +386,14 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
             return False
         if current_generation != generation:
             return False
-        expected_users = {str(account["username"]).lower() for account in _ami_accounts(db)}
+        accounts = _ami_accounts(db)
+        # _ami_accounts uses the same inheritance expansion as the generator,
+        # so these are the concrete sections that manager.conf will contain.
+        expected_users = {str(account["username"]).lower() for account in accounts}
+        existing_sections = set(_manager_values(db))
+        existing_sections.update(db.scalars(select(CustomLine.section).where(
+            CustomLine.file_name == "manager.conf", CustomLine.is_deleted.is_(False))))
+        expected_users.add(ami_apply_marker_section(generation, existing_sections).lower())
         general = _manager_values(db).get("general", {})
         expected_enabled = general.get("enabled", "yes").strip().lower() in {"yes", "true", "1", "on"}
         expected_address = general.get("bindaddr", "127.0.0.1").strip()
@@ -398,18 +406,39 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
     except OperationError:
         return False
 
-    enabled_match = re.search(r"^\s*Manager \(AMI\):\s*(yes|no)\s*$", settings_output,
-                              re.MULTILINE | re.IGNORECASE)
-    address_match = re.search(r"^\s*TCP Bindaddress:\s*(.*?)\s*$", settings_output,
-                              re.MULTILINE | re.IGNORECASE)
-    if enabled_match is None or address_match is None:
+    setting_values = {}
+    for line in settings_output.splitlines():
+        name, separator, value = line.partition(":")
+        if separator:
+            setting_values[name.strip().casefold()] = value.strip()
+    enabled_value = setting_values.get("manager (ami)", "").casefold()
+    bind_address = setting_values.get("tcp bindaddress".casefold())
+    if enabled_value not in {"yes", "no"} or bind_address is None:
         return False
-    if (enabled_match.group(1).lower() == "yes") != expected_enabled:
+    if (enabled_value == "yes") != expected_enabled:
         return False
     if expected_enabled:
         expected_bind = (f"[{expected_address}]:{expected_port}" if ":" in expected_address
                          else f"{expected_address}:{expected_port}")
-        if address_match.group(1) != expected_bind:
+        if bind_address != expected_bind:
+            return False
+        # Asterisk can retain the requested bind address in manager settings
+        # after the TCP listener failed to start. Require a real local TCP
+        # connection and AMI greeting before treating the listener as applied.
+        listener_host = expected_address
+        if listener_host in {"0.0.0.0", "*"}:
+            listener_host = "127.0.0.1"
+        elif listener_host in {"::", "::0"}:
+            listener_host = "::1"
+        try:
+            family = socket.AF_INET6 if ":" in listener_host else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM) as listener:
+                listener.settimeout(1.0)
+                listener.connect((listener_host, int(expected_port)))
+                greeting = listener.recv(1024)
+            if b"Asterisk Call Manager" not in greeting:
+                return False
+        except (OSError, ValueError):
             return False
 
     if "There are no manager users." in users_output:
@@ -421,7 +450,37 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
         if users_match is None:
             return False
         actual_users = {line.strip().lower() for line in users_match.group(1).splitlines() if line.strip()}
-    return actual_users == expected_users
+    if actual_users != expected_users:
+        return False
+
+    # The generated, deny-all marker carries this database generation into
+    # manager.conf. Seeing it proves Asterisk read the saved revision even
+    # when an account keeps the same username after a secret or ACL edit.
+    for account in accounts:
+        username = str(account["username"])
+        try:
+            user_output = cli.run(f"manager show user {username}")
+        except OperationError:
+            return False
+        read_match = re.search(r"^\s*read perm:\s*(.*?)\s*$", user_output,
+                               re.MULTILINE | re.IGNORECASE)
+        write_match = re.search(r"^\s*write perm:\s*(.*?)\s*$", user_output,
+                                re.MULTILINE | re.IGNORECASE)
+        secret_match = re.search(r"^\s*secret:\s*(.*?)\s*$", user_output,
+                                 re.MULTILINE | re.IGNORECASE)
+        if read_match is None or write_match is None or secret_match is None:
+            return False
+        normalize_permissions = lambda value: {
+            part.strip().lower() for part in value.split(",")
+            if part.strip() and part.strip().lower() != "<none>"
+        }
+        if normalize_permissions(read_match.group(1)) != account["read_permissions"]:
+            return False
+        if normalize_permissions(write_match.group(1)) != account["write_permissions"]:
+            return False
+        if bool(account["has_secret"]) != (secret_match.group(1).strip().lower() == "<set>"):
+            return False
+    return True
 
 
 def _apply_blocklist_change(database, asterisk_socket: Path, demo_mode: bool,
@@ -434,7 +493,16 @@ def _apply_blocklist_change(database, asterisk_socket: Path, demo_mode: bool,
             command = (f"database put denylist {node_number}/{remote_node_id} blocked"
                        if action == "put" else
                        f"database del denylist {node_number}/{remote_node_id}")
-            AsteriskSocket(asterisk_socket).run(command)
+            cli = AsteriskSocket(asterisk_socket)
+            cli.run(command)
+            readback = cli.run(f"database get denylist {node_number}/{remote_node_id}") or ""
+            if action == "put":
+                if re.search(r"^\s*Value:\s*blocked\s*$", readback,
+                             re.MULTILINE | re.IGNORECASE) is None:
+                    return "Asterisk did not confirm the blocklist value."
+            elif re.search(r"database entry not found|no such entry", readback,
+                           re.IGNORECASE) is None:
+                return "Asterisk did not confirm that the blocklist entry was removed."
     except OperationError as exc:
         return str(exc)
     key = f"denylist_pending:{node_number}:{remote_node_id}"
@@ -527,9 +595,29 @@ def _manager_values(db) -> dict[str, dict[str, str]]:
 
 
 def _ami_accounts(db) -> list[dict[str, object]]:
+    def permissions(value: str) -> set[str]:
+        selected = {part.strip().lower() for part in value.split(",") if part.strip()}
+        if selected == {"none"}:
+            return set()
+        if selected == {"all"}:
+            return set(AMI_PERMISSION_DETAILS) - {"all"}
+        return selected
+
+    merged = {}
+    for row in db.scalars(select(ConfigValue).where(ConfigValue.file_name == "manager.conf")):
+        merged[(row.section, row.key)] = row
+    for row in db.scalars(select(CustomValue).where(CustomValue.file_name == "manager.conf")):
+        merged[(row.section, row.key)] = row
+    values = [SimpleNamespace(file_name="manager.conf", section=section, key=key,
+                              value=row.value, secret=getattr(row, "secret", False))
+              for (section, key), row in merged.items()]
+    custom_rows = list(db.scalars(select(CustomLine).where(
+        CustomLine.file_name == "manager.conf", CustomLine.is_deleted.is_(False))))
+    custom = [SimpleNamespace(section=row.section, content=row.content,
+                              line_number=row.line_number) for row in custom_rows]
+    values, custom = _expand_asterisk_templates(values, custom)
     permits_by_section: dict[str, list[str]] = {}
-    for line in db.scalars(select(CustomLine).where(
-            CustomLine.file_name == "manager.conf", CustomLine.is_deleted.is_(False))):
+    for line in custom:
         content = line.content.strip()
         if content[:6].lower() == "permit":
             value = content[6:].lstrip()
@@ -537,7 +625,10 @@ def _ami_accounts(db) -> list[dict[str, object]]:
                 permits_by_section.setdefault(line.section, []).append(
                     value[2:].strip() if value.startswith("=>") else value[1:].strip())
     accounts = []
-    for username, values in sorted(_manager_values(db).items(), key=lambda item: item[0].lower()):
+    sections: dict[str, dict[str, str]] = {}
+    for row in values:
+        sections.setdefault(row.section, {})[row.key.lower()] = row.value
+    for username, values in sorted(sections.items(), key=lambda item: item[0].lower()):
         if username.lower() == "general" or not any(
                 key in values for key in ("secret", "read", "write", "permit")):
             continue
@@ -551,14 +642,16 @@ def _ami_accounts(db) -> list[dict[str, object]]:
             "permit": "\n".join(permits),
             "permits": permits,
             "has_secret": bool(values.get("secret")),
-            "read_permissions": {value.strip().lower() for value in values.get("read", "").split(",")},
-            "write_permissions": {value.strip().lower() for value in values.get("write", "").split(",")},
+            "read_permissions": permissions(values.get("read", "")),
+            "write_permissions": permissions(values.get("write", "")),
         })
     return accounts
 
 
 def _valid_ami_username(username: str) -> bool:
-    return bool(re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}", username)) and username.lower() != "general"
+    return (bool(re.fullmatch(r"[A-Za-z0-9_.@-]{1,80}", username))
+            and username.lower() != "general"
+            and not username.lower().startswith("__node_manager_apply_"))
 
 
 def _valid_source_network(value: str) -> str | None:
@@ -842,7 +935,9 @@ def create_app(settings: Settings | None = None) -> Flask:
                     uptime = _asterisk_uptime_seconds(settings)
                     if _restart_observed(baseline, uptime):
                         _acknowledge_pending_apply(settings.database, "restart", generation)
-                        _acknowledge_ami_apply(settings.database, ami_generation)
+                        if _ami_runtime_matches(settings.database, settings.asterisk_socket,
+                                                ami_generation):
+                            _acknowledge_ami_apply(settings.database, ami_generation)
                         return
                     time.sleep(1)
                 logger.warning("Asterisk restart did not reconnect within one hour; pending state remains.")

@@ -47,6 +47,24 @@ def test_generation_renders_typed_node_and_simpleusb_settings(database):
     assert "rxmixerset = 500" not in simpleusb
 
 
+def test_ami_apply_pending_generation_is_emitted_as_a_deny_all_manager_marker(database):
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as session:
+            session.add(Setting(key="ami_apply_pending", value='{"generation": 12}'))
+        manager = render_database(database)["manager.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+    assert "[__node_manager_apply_12]" in manager
+    assert "secret = node-manager-12" in manager
+    assert "read = none" in manager
+    assert "write = none" in manager
+    marker_section = manager.split("[__node_manager_apply_12]", 1)[1]
+    assert "deny = 0.0.0.0/0.0.0.0" in marker_section
+    assert "deny = ::/0" in marker_section
+
+
 def test_generation_renders_managed_peer_mappings_and_omits_unresolved_dns(database):
     sessions = session_factory(database)
     try:
