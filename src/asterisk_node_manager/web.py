@@ -444,12 +444,25 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
     if "There are no manager users." in users_output:
         actual_users = set()
     else:
-        users_match = re.search(
-            r"^username\s*\n-+\s*\n(.*?)\n-+\n\d+ manager users configured\.",
-            users_output, re.MULTILINE | re.DOTALL | re.IGNORECASE)
-        if users_match is None:
+        user_lines = users_output.splitlines()
+        header_index = next((index for index, line in enumerate(user_lines)
+                             if line.strip().casefold() == "username"), None)
+        footer_index = next((index for index, line in enumerate(user_lines)
+                             if line.strip().casefold().endswith(" manager users configured.")), None)
+        if (header_index is None or footer_index is None or header_index + 2 >= footer_index
+                or not user_lines[header_index + 1].strip()
+                or set(user_lines[header_index + 1].strip()) != {"-"}
+                or not user_lines[footer_index - 1].strip()
+                or set(user_lines[footer_index - 1].strip()) != {"-"}):
             return False
-        actual_users = {line.strip().lower() for line in users_match.group(1).splitlines() if line.strip()}
+        footer_count, separator, footer_label = user_lines[footer_index].strip().partition(" ")
+        if (not separator or not footer_count.isdecimal()
+                or footer_label.casefold() != "manager users configured."):
+            return False
+        actual_users = {line.strip().lower() for line in user_lines[header_index + 2:footer_index - 1]
+                        if line.strip()}
+        if int(footer_count) != len(actual_users):
+            return False
     if actual_users != expected_users:
         return False
 
@@ -462,23 +475,25 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
             user_output = cli.run(f"manager show user {username}")
         except OperationError:
             return False
-        read_match = re.search(r"^\s*read perm:\s*(.*?)\s*$", user_output,
-                               re.MULTILINE | re.IGNORECASE)
-        write_match = re.search(r"^\s*write perm:\s*(.*?)\s*$", user_output,
-                                re.MULTILINE | re.IGNORECASE)
-        secret_match = re.search(r"^\s*secret:\s*(.*?)\s*$", user_output,
-                                 re.MULTILINE | re.IGNORECASE)
-        if read_match is None or write_match is None or secret_match is None:
+        user_values = {}
+        for line in user_output.splitlines():
+            name, separator, value = line.partition(":")
+            if separator:
+                user_values[name.strip().casefold()] = value.strip()
+        read_permissions = user_values.get("read perm")
+        write_permissions = user_values.get("write perm")
+        secret = user_values.get("secret")
+        if read_permissions is None or write_permissions is None or secret is None:
             return False
         normalize_permissions = lambda value: {
             part.strip().lower() for part in value.split(",")
             if part.strip() and part.strip().lower() != "<none>"
         }
-        if normalize_permissions(read_match.group(1)) != account["read_permissions"]:
+        if normalize_permissions(read_permissions) != account["read_permissions"]:
             return False
-        if normalize_permissions(write_match.group(1)) != account["write_permissions"]:
+        if normalize_permissions(write_permissions) != account["write_permissions"]:
             return False
-        if bool(account["has_secret"]) != (secret_match.group(1).strip().lower() == "<set>"):
+        if bool(account["has_secret"]) != (secret.strip().lower() == "<set>"):
             return False
     return True
 

@@ -1881,6 +1881,11 @@ def test_ami_pending_is_acknowledged_only_when_runtime_readback_matches(tmp_path
         users_output = ("\nusername\n--------\nremote-client\n"
                         "__node_manager_apply_1\n-------------------\n2 manager users configured.\n")
         assert _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        users_output = users_output.replace("2 manager users configured.",
+                                            "3 manager users configured.")
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        users_output = ("\nusername\n--------\nremote-client\n"
+                        "__node_manager_apply_1\n-------------------\n2 manager users configured.\n")
         FakeListenerSocket.ready = False
         assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
         FakeListenerSocket.ready = True
