@@ -7,6 +7,7 @@ import os
 import grp
 import pwd
 import re
+import json
 import sqlite3
 import tempfile
 import sys
@@ -21,7 +22,7 @@ from .asterisk_config import (expand_asterisk_inheritance, is_asterisk_include,
                               is_secret_key, parse_config)
 from .migrate import upgrade_database, validate_database_backup
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node,
-                     PeerMapping, SimpleUSBSettings, USBRadioSettings)
+                     PeerMapping, Setting, SimpleUSBSettings, USBRadioSettings)
 from .peers import (format_peer_endpoint, normalize_peer_mapping,
                     refresh_dns_mappings_unlocked)
 from .configuration import (NODE_CONFIG_FIELDS, apply_interface_config_values,
@@ -324,6 +325,26 @@ def _import_config(path: Path, commit: bool, settings) -> int:
                       file=sys.stderr)
                 return 2
     upgrade_database(settings.database)
+    incoming_node_numbers = {
+        number for item in files if item.name == "rpt.conf"
+        for section in parse_config(item.name, item.read_text(errors="replace"))[0]
+        if (number := _node_number_from_section(section)) is not None
+    }
+    with session_factory(settings.database)() as db:
+        for node_number in incoming_node_numbers:
+            if db.query(Node.id).filter_by(node_number=node_number).first() is not None:
+                continue
+            pending_rows = db.query(Setting).filter(
+                Setting.key.like(f"denylist_pending:{node_number}:%")).all()
+            for row in pending_rows:
+                try:
+                    action = json.loads(row.value).get("action")
+                except (TypeError, json.JSONDecodeError, AttributeError):
+                    continue
+                if action == "delete":
+                    print(f"Node ID {node_number} still has pending blocklist cleanup; "
+                          "retry Asterisk updates before reusing it.", file=sys.stderr)
+                    return 2
     with session_factory(settings.database)() as db:
         for item in files:
             values, lines = parse_config(item.name, item.read_text(errors="replace"))

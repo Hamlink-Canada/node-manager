@@ -2,7 +2,7 @@ from asterisk_node_manager import cli
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import session_factory
 from asterisk_node_manager.configuration import node_config_values
-from asterisk_node_manager.models import CustomLine, CustomValue, Node, PeerMapping
+from asterisk_node_manager.models import CustomLine, CustomValue, Node, PeerMapping, Setting
 from asterisk_node_manager.generate import render_database
 import pytest
 from asterisk_node_manager.migrate import upgrade_database
@@ -196,6 +196,24 @@ def test_import_rejects_node_ids_with_fewer_than_four_digits(monkeypatch, tmp_pa
 
     assert cli._import_config(source, True, settings) == 2
     assert not settings.database.exists()
+
+
+def test_import_does_not_reuse_node_with_pending_blocklist_cleanup(monkeypatch, tmp_path):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / "rpt.conf").write_text("[1234]\nrxchannel=Local/pseudo\n")
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *args: None)
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Setting(key="denylist_pending:1234:54321", value='{"action": "delete"}'))
+
+    assert cli._import_config(source, True, settings) == 2
+    with sessions() as db:
+        assert db.query(Node).filter_by(node_number=1234).one_or_none() is None
+    sessions.kw["bind"].dispose()
 
 
 def test_imported_codec_directives_keep_source_order_when_regenerated(monkeypatch, tmp_path):

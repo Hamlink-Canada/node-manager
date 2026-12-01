@@ -7,6 +7,10 @@
   <div class="small mt-2">The configuration import does not import AstDB entries. This editor shows blocklist entries saved in Node Manager and writes edits to Asterisk immediately.</div>
 </div>
 
+{% for node_number, pending in orphaned_pending|dictsort %}
+<div class="alert alert-warning" role="status"><strong>Blocklist cleanup is pending</strong> for removed Node Number <code>{{ node_number }}</code> (Node IDs {{ pending|sort|join(', ') }}). Retry this cleanup before reusing the Node Number.{% if is_writer() %}<form method="post" action="{{ url_for('sync_blocklist', node_number=node_number) }}" class="mt-2"><button class="btn btn-sm btn-outline-warning" type="submit">Retry Asterisk cleanup</button></form>{% endif %}</div>
+{% endfor %}
+
 {% for node in nodes %}
 {% set entries = blocklists.get(node.node_number, {}) %}
 {% set pending = pending_blocklists.get(node.node_number, []) %}

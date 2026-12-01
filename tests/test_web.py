@@ -1070,6 +1070,16 @@ def test_pending_apply_ack_does_not_delete_a_concurrent_publication(tmp_path):
     assert pending["generation"] == publication["generation"]
 
 
+def test_restart_ack_clears_restart_required_state(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    state = _mark_pending_apply(settings.database, "restart")
+    _acknowledge_pending_apply(settings.database, "restart", state["generation"])
+    with session_factory(settings.database)() as db:
+        assert db.get(Setting, "asterisk_apply_pending") is None
+
+
 def test_restart_waiting_update_does_not_overwrite_a_newer_publication(tmp_path):
     settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
                         demo_output_directory=tmp_path / "generated")
@@ -1783,6 +1793,99 @@ def test_ami_reload_only_clears_the_generation_it_captured(tmp_path):
             assert db.get(Setting, "ami_apply_pending") is None
     finally:
         _dispose(sessions, settings.database)
+
+
+def test_ami_acl_cleanup_recognizes_imported_generated_rules_and_keeps_manual_denies(tmp_path):
+    from asterisk_node_manager.web import _replace_ami_source_acl
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    marker = "; node-manager-managed-ami-source-acl"
+    try:
+        with sessions.begin() as db:
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=1,
+                              content="deny = 0.0.0.0/0.0.0.0", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=2,
+                              content="deny = ::/0", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=3,
+                              content="permit = 192.0.2.10/32", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=4,
+                              content=f"deny = 0.0.0.0/0.0.0.0 {marker}", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=5,
+                              content="deny = 0.0.0.0/0.0.0.0 ; manual rule", is_default=False))
+            _replace_ami_source_acl(db, "account", ["192.0.2.0/24"])
+        with sessions() as db:
+            rows = db.scalars(select(CustomLine).where(
+                CustomLine.file_name == "manager.conf", CustomLine.section == "account",
+                CustomLine.is_default.is_(False))).all()
+            marked = [row for row in rows if marker in row.content]
+            assert len(marked) == 2
+            assert all(row.line_number >= 10**6 for row in marked)
+            assert any("manual rule" in row.content for row in rows)
+        with sessions.begin() as db:
+            _replace_ami_source_acl(db, "account", [])
+        with sessions() as db:
+            rows = db.scalars(select(CustomLine).where(
+                CustomLine.file_name == "manager.conf", CustomLine.section == "account",
+                CustomLine.is_default.is_(False))).all()
+            assert [row.content for row in rows] == ["deny = 0.0.0.0/0.0.0.0 ; manual rule"]
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_deleted_node_keeps_failed_blocklist_cleanup_retryable(tmp_path, monkeypatch):
+    from asterisk_node_manager import web
+    from asterisk_node_manager.live_operations.base import OperationError
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=False,
+                        asterisk_directory=tmp_path / "asterisk",
+                        asterisk_socket=tmp_path / "asterisk.ctl",
+                        writer_allowlist=tmp_path / "writers",
+                        secret_key_file=tmp_path / "secret")
+    from asterisk_node_manager.migrate import upgrade_database
+    upgrade_database(settings.database)
+    settings.secret_key_file.write_text("test-secret-key")
+    settings.writer_allowlist.write_text("testuser\n")
+    monkeypatch.setattr(web, "_request_authentication", lambda _settings, _user, _password: True)
+    monkeypatch.setattr(web, "_regenerate_or_503", lambda _settings: None)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login", data={"username": "testuser", "password": "password"})
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Node(node_number=4321, name="Test node"))
+        db.add(Setting(key="denylist:4321", value=json.dumps({"12345": "reason"})))
+    with sessions() as db:
+        node_id = db.scalar(select(Node.id).where(Node.node_number == 4321))
+    calls = []
+
+    class FakeAsteriskSocket:
+        def __init__(self, path):
+            self.path = path
+
+        def run(self, command):
+            calls.append(command)
+            if len(calls) == 1:
+                raise OperationError("socket unavailable")
+
+    monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+    removed = client.post(f"/nodes/{node_id}/delete", follow_redirects=True)
+    assert removed.status_code == 200
+    with sessions() as db:
+        assert db.scalar(select(Node.id).where(Node.node_number == 4321)) is None
+        assert db.get(Setting, "denylist:4321") is None
+        assert json.loads(db.get(Setting, "denylist_pending:4321:12345").value) == {"action": "delete"}
+    page = client.get("/blocklists")
+    assert b"Retry Asterisk cleanup" in page.data
+    retried = client.post("/blocklists/4321/sync", follow_redirects=True)
+    assert retried.status_code == 200
+    with sessions() as db:
+        assert db.get(Setting, "denylist_pending:4321:12345") is None
+    assert calls.count("database del denylist 4321/12345") == 2
+    _dispose(sessions, settings.database)
 
 
 def test_ami_delete_confirmation_does_not_interpolate_username_as_javascript(tmp_path):
