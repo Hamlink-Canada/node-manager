@@ -1363,6 +1363,32 @@ def test_advanced_simpleusb_file_editor_saves_known_and_unknown_fields(tmp_path)
         _dispose(sessions, settings.database)
 
 
+def test_usb_editor_cannot_recreate_node_with_pending_blocklist_cleanup(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist_pending:9876:54321", value='{"action": "delete"}'))
+        content = "[9876]\nrxmixerset=500\n"
+        preview = client.post("/files/simpleusb.conf", data={"action": "preview", "content": content})
+        assert preview.status_code == 200
+        committed = client.post("/files/simpleusb.conf", data={
+            "action": "commit", "confirmed": "yes", "content": content,
+            "preview_hash": hashlib.sha256(content.encode()).hexdigest(),
+        })
+        assert committed.status_code == 400
+        with sessions() as db:
+            assert db.query(Node).filter_by(node_number=9876).one_or_none() is None
+            assert db.get(Setting, "denylist_pending:9876:54321") is not None
+    finally:
+        _dispose(sessions, settings.database)
+
+
 def test_advanced_usbradio_file_editor_saves_typed_and_unknown_fields(tmp_path):
     settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
                         demo_output_directory=tmp_path / "generated")
@@ -1795,6 +1821,38 @@ def test_ami_reload_only_clears_the_generation_it_captured(tmp_path):
         _dispose(sessions, settings.database)
 
 
+def test_ami_pending_is_acknowledged_only_when_runtime_readback_matches(tmp_path, monkeypatch):
+    from asterisk_node_manager import web
+    from asterisk_node_manager.web import _ami_runtime_matches, _mark_ami_apply_pending
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        asterisk_socket=tmp_path / "asterisk.ctl")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(CustomValue(file_name="manager.conf", section="remote-client", key="secret",
+                               value="secret", secret=True))
+            _mark_ami_apply_pending(db)
+        settings_output = "Manager (AMI): yes\nTCP Bindaddress: 127.0.0.1:5038\n"
+        users_output = "\nusername\n--------\nremote-client\n-------------------\n1 manager users configured.\n"
+
+        class FakeAsteriskSocket:
+            def __init__(self, _path):
+                pass
+
+            def run(self, command):
+                return settings_output if command == "manager show settings" else users_output
+
+        monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+        assert _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        users_output = "There are no manager users.\n"
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 2)
+    finally:
+        _dispose(sessions, settings.database)
+
+
 def test_ami_acl_cleanup_recognizes_imported_generated_rules_and_keeps_manual_denies(tmp_path):
     from asterisk_node_manager.web import _replace_ami_source_acl
 
@@ -1858,6 +1916,8 @@ def test_deleted_node_keeps_failed_blocklist_cleanup_retryable(tmp_path, monkeyp
     with sessions.begin() as db:
         db.add(Node(node_number=4321, name="Test node"))
         db.add(Setting(key="denylist:4321", value=json.dumps({"12345": "reason"})))
+        db.add(CustomValue(file_name="manager.conf", section="4321", key="secret",
+                           value="account-secret", secret=True))
     with sessions() as db:
         node_id = db.scalar(select(Node.id).where(Node.node_number == 4321))
     calls = []
@@ -1878,6 +1938,8 @@ def test_deleted_node_keeps_failed_blocklist_cleanup_retryable(tmp_path, monkeyp
         assert db.scalar(select(Node.id).where(Node.node_number == 4321)) is None
         assert db.get(Setting, "denylist:4321") is None
         assert json.loads(db.get(Setting, "denylist_pending:4321:12345").value) == {"action": "delete"}
+        assert db.query(CustomValue).filter_by(
+            file_name="manager.conf", section="4321", key="secret").one().value == "account-secret"
     page = client.get("/blocklists")
     assert b"Retry Asterisk cleanup" in page.data
     retried = client.post("/blocklists/4321/sync", follow_redirects=True)

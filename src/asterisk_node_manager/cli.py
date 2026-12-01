@@ -326,7 +326,7 @@ def _import_config(path: Path, commit: bool, settings) -> int:
                 return 2
     upgrade_database(settings.database)
     incoming_node_numbers = {
-        number for item in files if item.name == "rpt.conf"
+        number for item in files if item.name in {"rpt.conf", "simpleusb.conf", "usbradio.conf"}
         for section in parse_config(item.name, item.read_text(errors="replace"))[0]
         if (number := _node_number_from_section(section)) is not None
     }

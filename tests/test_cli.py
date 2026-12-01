@@ -216,6 +216,25 @@ def test_import_does_not_reuse_node_with_pending_blocklist_cleanup(monkeypatch, 
     sessions.kw["bind"].dispose()
 
 
+@pytest.mark.parametrize("filename", ["simpleusb.conf", "usbradio.conf"])
+def test_import_usb_file_does_not_reuse_node_with_pending_blocklist_cleanup(
+        monkeypatch, tmp_path, filename):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / filename).write_text("[1234]\nrxdemod=speaker\n")
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Setting(key="denylist_pending:1234:54321", value='{"action": "delete"}'))
+
+    assert cli._import_config(source, True, settings) == 2
+    with sessions() as db:
+        assert db.query(Node).filter_by(node_number=1234).one_or_none() is None
+    sessions.kw["bind"].dispose()
+
+
 def test_imported_codec_directives_keep_source_order_when_regenerated(monkeypatch, tmp_path):
     source = tmp_path / "existing"
     source.mkdir()
