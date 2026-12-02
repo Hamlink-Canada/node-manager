@@ -1,3 +1,6 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
 #!/bin/sh
 set -e
 
@@ -169,4 +172,16 @@ PY
 esac
 
 #DEBHELPER#
+
+if [ "$1" = configure ] && [ -n "${2:-}" ]; then
+  state_file=/run/asterisk-node-manager-upgrade-active-units
+  if [ -f "$state_file" ]; then
+    while IFS= read -r unit; do
+      [ -n "$unit" ] || continue
+      deb-systemd-invoke start "$unit" || true
+    done < "$state_file"
+    rm -f "$state_file"
+  fi
+fi
+
 exit 0
