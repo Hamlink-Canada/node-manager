@@ -1,0 +1,16 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+#!/bin/sh
+set -e
+
+case "$1" in
+  remove|deconfigure)
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+      deb-systemd-invoke stop asterisk-node-manager.service asterisk-node-manager-writer.socket || true
+    fi
+    ;;
+esac
+
+#DEBHELPER#
+exit 0
