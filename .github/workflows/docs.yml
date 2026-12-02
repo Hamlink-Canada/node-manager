@@ -1,3 +1,6 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
 name: Documentation
 
 on:
@@ -35,7 +38,7 @@ jobs:
           cache-dependency-path: site/requirements.txt
 
       - name: Install documentation tools
-        run: python -m pip install -r site/requirements.txt
+        run: python -m pip install --require-hashes --only-binary :all: -r site/requirements.txt
 
       - name: Build documentation
         run: zensical build --config-file site/zensical.toml --strict
