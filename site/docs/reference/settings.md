@@ -1,3 +1,6 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
 !!! warning "In active development"
 
     Screenshots and details may change as the app develops.
@@ -49,12 +52,21 @@ sudo systemctl restart asterisk-node-manager.service asterisk-node-manager-write
 ### Opening the app from another computer
 
 The default `web.listen_address` keeps the app available only on the Asterisk
-computer. The app serves pages over unencrypted HTTP, so a remote browser
-connection can expose your Linux sign-in name and password on the network. Do
-not expose this listener directly to another computer. For remote use, put an
-HTTPS reverse proxy or a protected tunnel in front of the app, restrict who can
-reach it, and then set `web.listen_address` to the appropriate local address.
-Anyone who can reach the app still needs a valid Linux account to sign in.
+computer. The app serves pages over unencrypted HTTP, so a direct remote
+connection can expose your Linux sign-in name and password. Do not expose this
+listener directly to another computer. HTTPS reverse-proxy sign-in is not yet
+supported. For remote access, use an SSH tunnel and keep the app bound to its
+default address. From your workstation, run:
+
+```sh
+ssh -L 8765:127.0.0.1:8765 YOUR_USERNAME@ASTERISK_HOST
+```
+
+Keep the connection open and visit <http://127.0.0.1:8765> on your workstation.
+Replace the placeholders with your Linux username and the Asterisk computer's
+host name or address. SSH encrypts the connection between the two computers.
+Anyone who can reach the app through that tunnel still needs a valid Linux
+account to sign in.
 
 ## Networks and peer connections
 
