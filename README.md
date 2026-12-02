@@ -9,19 +9,27 @@ review changes, check system status, and back up its saved data.
 
 ## Install and open the app
 
-Install the `asterisk-node-manager` Debian package on the Debian 12 or 13
-computer that runs your Asterisk system. Then start the app and its
-configuration-writing service:
+> **Already using Asterisk?** Before installing Node Manager, back up
+> `/etc/asterisk`. The first time its writer starts, it creates managed
+> Asterisk files from the app's saved data and can replace existing files. Import your current
+> Asterisk configuration before starting the writer. The [installation
+> guide](https://hamlink-canada.github.io/node-manager/getting-started/install/)
+> walks through the backup and import steps.
+
+On the Debian 12 or 13 computer that runs your Asterisk system, install the
+`asterisk-node-manager` package.
+
+Allow your Linux account to make changes before starting the app. Replace the
+`YOUR_USERNAME` placeholder with your account name:
+
+```sh
+sudo astnode --config /etc/asterisk-node-manager/config.toml writers add YOUR_USERNAME
+```
+
+Then start the app and its configuration-writing service:
 
 ```sh
 sudo systemctl enable --now asterisk-node-manager.service asterisk-node-manager-writer.socket
-```
-
-Allow your Linux account to make changes. Replace `YOUR_USERNAME` with the
-account name you use on that computer:
-
-```sh
-sudo astnode writers add YOUR_USERNAME
 ```
 
 Open <http://127.0.0.1:8765> in a browser on the Asterisk computer and sign in

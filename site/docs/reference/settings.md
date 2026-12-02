@@ -31,7 +31,7 @@ sudo systemctl restart asterisk-node-manager.service asterisk-node-manager-write
 | `paths.database` | `/var/lib/asterisk-node-manager/manager.sqlite3` | The database where the app saves nodes and other information. Keep this file with your backups. |
 | `paths.asterisk_directory` | `/etc/asterisk` | The folder where the app writes the Asterisk configuration files it manages. |
 | `paths.writer_socket` | `/run/asterisk-node-manager/writer.sock` | The private connection used by the app to send file changes to its writing service. Leave this as-is for a normal package installation. |
-| `paths.writer_allowlist` | `/etc/asterisk-node-manager/writers` | The list of Linux accounts allowed to make changes. Manage the list with `sudo astnode writers add USERNAME` and `sudo astnode writers remove USERNAME`. |
+| `paths.writer_allowlist` | `/etc/asterisk-node-manager/writers` | The list of Linux accounts allowed to make changes. Manage the list with `sudo astnode --config /etc/asterisk-node-manager/config.toml writers add USERNAME` and `sudo astnode --config /etc/asterisk-node-manager/config.toml writers remove USERNAME`. |
 | `paths.network_profiles_directory` | `/etc/asterisk-node-manager/networks` | The folder where additional network profile files are stored. |
 | `paths.asterisk_socket` | `/var/run/asterisk/asterisk.ctl` | The local Asterisk control socket the app uses to check status and request live actions. |
 | `paths.demo_output_directory` | `/tmp/asterisk-node-manager-demo` | The folder where generated sample files are placed when demo mode is enabled. |
@@ -49,10 +49,12 @@ sudo systemctl restart asterisk-node-manager.service asterisk-node-manager-write
 ### Opening the app from another computer
 
 The default `web.listen_address` keeps the app available only on the Asterisk
-computer. To use a browser on another computer, set it to the Asterisk
-computer's network address, then restart the services. Only make this change
-on a trusted network and restrict who can reach the app. Anyone who can reach
-the app still needs a valid Linux account to sign in.
+computer. The app serves pages over unencrypted HTTP, so a remote browser
+connection can expose your Linux sign-in name and password on the network. Do
+not expose this listener directly to another computer. For remote use, put an
+HTTPS reverse proxy or a protected tunnel in front of the app, restrict who can
+reach it, and then set `web.listen_address` to the appropriate local address.
+Anyone who can reach the app still needs a valid Linux account to sign in.
 
 ## Networks and peer connections
 

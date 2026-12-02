@@ -11,12 +11,49 @@ Before you begin, make sure you can sign in to that computer with an account
 that has administrator access. You will also need the Debian package supplied
 for your release.
 
-## 1. Install and start the app
+## 1. Protect existing Asterisk settings
 
-Install the `asterisk-node-manager` package. The package creates the app's
-settings file and database. The settings file is
-`/etc/asterisk-node-manager/config.toml`; most installations can use the
-defaults in that file.
+If this computer already runs Asterisk, back up `/etc/asterisk` before
+installing Node Manager. The app builds managed Asterisk files from its saved
+data. If the writer starts while the app's database is still empty, it can
+replace existing files.
+
+Install the package. It creates the app's settings file and database, but does
+not enable or start the services. This gives you time to import your Asterisk
+settings first. The settings file is
+`/etc/asterisk-node-manager/config.toml`; most installations can use its
+defaults.
+
+Preview the import of your current `.conf` files:
+
+```sh
+sudo astnode --config /etc/asterisk-node-manager/config.toml import /etc/asterisk
+```
+
+Review the preview. If it lists the files you expect, import them into Node
+Manager's database:
+
+```sh
+sudo astnode --config /etc/asterisk-node-manager/config.toml import /etc/asterisk --commit
+```
+
+The import reads `.conf` files; it does not import AstDB. Keep your backup in
+case you need to restore the original files.
+
+## 2. Allow your account to make changes
+
+Use your Linux account name in place of `YOUR_USERNAME`:
+
+```sh
+sudo astnode --config /etc/asterisk-node-manager/config.toml writers add YOUR_USERNAME
+```
+
+The app uses your Linux account and password to sign you in. Accounts that are
+not on the writer allowlist can view configuration but cannot change it. To
+remove change access later, run
+`sudo astnode --config /etc/asterisk-node-manager/config.toml writers remove YOUR_USERNAME`.
+
+## 3. Start the app
 
 Start the web app and its file-writing service:
 
@@ -27,19 +64,7 @@ sudo systemctl enable --now asterisk-node-manager.service asterisk-node-manager-
 The web app provides the interface. The separate writer service applies
 approved changes to the Asterisk configuration files.
 
-## 2. Allow your account to make changes
-
-Use your Linux account name in place of `YOUR_USERNAME`:
-
-```sh
-sudo astnode writers add YOUR_USERNAME
-```
-
-The app uses your Linux account and password to sign you in. Accounts that are
-not on the writer allowlist can view configuration but cannot change it. To
-remove change access later, run `sudo astnode writers remove YOUR_USERNAME`.
-
-## 3. Open the app
+## 4. Open the app
 
 On the Debian computer, open <http://127.0.0.1:8765>. Sign in with your Linux
 username and password. The default address accepts connections from the

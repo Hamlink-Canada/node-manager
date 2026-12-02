@@ -24,7 +24,9 @@ unavailable.
 Use **Read current settings** before changing a level. Adjust the controls and
 choose **Apply live changes** to send them to the running driver. These live
 changes are temporary. Save the desired value in the node settings to keep it
-in the generated configuration.
+in the generated configuration. The USBRadio **Transmit limiter setpoint**
+(`txslimsp`) has no saved setting, so changing it live will not make it
+persistent.
 
 Reloading the channel driver reapplies saved settings and may replace live
 changes that have not been saved. Use that action only when needed.

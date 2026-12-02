@@ -67,11 +67,12 @@ The default database path for a system installation is
 
 Web access uses the host PAM service. PAM users can view configuration. Only
 usernames in the root-managed writer allowlist can make changes or download
-and restore database backups. Manage the allowlist with:
+and restore database backups. For an installed package, manage the allowlist
+with:
 
 ```sh
-sudo astnode writers add USERNAME
-sudo astnode writers remove USERNAME
+sudo astnode --config /etc/asterisk-node-manager/config.toml writers add USERNAME
+sudo astnode --config /etc/asterisk-node-manager/config.toml writers remove USERNAME
 ```
 
 The application generates complete configurations from its bundled baselines
@@ -118,15 +119,15 @@ database migration. The upload format is described in
 [`docs/network-profile.schema.json`](docs/network-profile.schema.json).
 
 Peer mappings are separate from network profiles. They can be managed in the
-web interface or with `astnode peers add NODE_ID HOST [--port PORT]`,
-`astnode peers set EXISTING_NODE_ID NODE_ID HOST [--port PORT]`,
-`astnode peers delete NODE_ID`, and `astnode peers list`:
+web interface or with the CLI. For a package installation, use `sudo` and pass
+the installed settings file before the command. In a local checkout, use
+`--config node-manager.toml` instead:
 
 ```sh
-astnode peers add NODE_ID HOST [--port PORT]
-astnode peers set EXISTING_NODE_ID NODE_ID HOST [--port PORT]
-astnode peers delete NODE_ID
-astnode peers list
+sudo astnode --config /etc/asterisk-node-manager/config.toml peers add NODE_ID HOST [--port PORT]
+sudo astnode --config /etc/asterisk-node-manager/config.toml peers set EXISTING_NODE_ID NODE_ID HOST [--port PORT]
+sudo astnode --config /etc/asterisk-node-manager/config.toml peers delete NODE_ID
+sudo astnode --config /etc/asterisk-node-manager/config.toml peers list
 ```
 
 DNS-backed mappings refresh every five minutes by default. Set
