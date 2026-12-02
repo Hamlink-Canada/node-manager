@@ -200,12 +200,19 @@ restore_active_units() {
   rm -f "$state_file"
 }
 
-if [ "$1" = configure ] && [ -n "${2:-}" ]; then
-  restore_active_units /run/asterisk-node-manager-upgrade-active-units
-fi
-
-if [ "$1" = abort-deconfigure ]; then
-  restore_active_units /run/asterisk-node-manager-deconfigure-active-units
-fi
+case "$1" in
+  configure)
+    if [ -n "${2:-}" ]; then
+      restore_active_units /run/asterisk-node-manager-upgrade-active-units
+    fi
+    restore_active_units /run/asterisk-node-manager-deconfigure-active-units
+    ;;
+  abort-upgrade)
+    restore_active_units /run/asterisk-node-manager-upgrade-active-units
+    ;;
+  abort-deconfigure)
+    restore_active_units /run/asterisk-node-manager-deconfigure-active-units
+    ;;
+esac
 
 exit 0

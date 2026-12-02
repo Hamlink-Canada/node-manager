@@ -26,11 +26,11 @@ defaults.
 
 Before importing, make a backup of the new Node Manager database too. This lets
 you restore the database and Asterisk files to their matching pre-import state
-if the import needs to be undone. The services are not running yet, so copy the
-database file now:
+if the import needs to be undone. Save a backup using Node Manager's backup
+command:
 
 ```sh
-sudo cp -a /var/lib/asterisk-node-manager/manager.sqlite3 /root/node-manager-before-import.sqlite3
+sudo astnode --config /etc/asterisk-node-manager/config.toml backup /root/node-manager-before-import.sqlite3
 ```
 
 Preview the import of your current `.conf` files:
