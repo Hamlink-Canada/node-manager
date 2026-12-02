@@ -9,7 +9,7 @@ case "$1" in
     if command -v systemctl >/dev/null 2>&1; then
       for unit in asterisk-node-manager-writer.socket asterisk-node-manager.service; do
         if systemctl is-active --quiet "$unit"; then
-          printf '%s\\n' "$unit" >> "$state_file"
+          printf '%s\n' "$unit" >> "$state_file"
         fi
       done
     fi
