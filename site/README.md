@@ -1,6 +1,3 @@
-Failed to create stream fd: Operation not permitted
-Failed to create stream fd: Operation not permitted
-Failed to create stream fd: Operation not permitted
 # Node Manager documentation site
 
 This folder contains the source for the Asterisk Node Manager documentation
