@@ -1,3 +1,6 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
 !!! warning "In active development"
 
     Screenshots and details may change as the app develops.
@@ -32,6 +35,10 @@ sudo astnode --config /etc/asterisk-node-manager/config.toml import /etc/asteris
 
 Review the preview. If it lists the files you expect, import them into Node
 Manager's database:
+
+The `--commit` option writes to the database and immediately regenerates
+managed files in `/etc/asterisk`, replacing their current contents. Confirm
+your backup is complete before running it.
 
 ```sh
 sudo astnode --config /etc/asterisk-node-manager/config.toml import /etc/asterisk --commit
