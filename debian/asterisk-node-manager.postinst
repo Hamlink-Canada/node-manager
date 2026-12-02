@@ -170,15 +170,42 @@ esac
 
 #DEBHELPER#
 
+restore_active_units() {
+  state_file=$1
+  [ -f "$state_file" ] || return 0
+
+  while IFS= read -r unit; do
+    [ -n "$unit" ] || continue
+
+    # deb-systemd-invoke skips disabled units. These units were running before
+    # the package operation, so honor policy-rc.d and then restore that state.
+    if [ -x /usr/sbin/policy-rc.d ]; then
+      if /usr/sbin/policy-rc.d "$unit" start; then
+        policy_status=0
+      else
+        policy_status=$?
+      fi
+      case "$policy_status" in
+        0|104) ;;
+        101) continue ;;
+        *)
+          echo "policy-rc.d returned $policy_status for $unit; leaving it stopped." >&2
+          continue
+          ;;
+      esac
+    fi
+
+    systemctl --quiet start "$unit"
+  done < "$state_file"
+  rm -f "$state_file"
+}
+
 if [ "$1" = configure ] && [ -n "${2:-}" ]; then
-  state_file=/run/asterisk-node-manager-upgrade-active-units
-  if [ -f "$state_file" ]; then
-    while IFS= read -r unit; do
-      [ -n "$unit" ] || continue
-      deb-systemd-invoke start "$unit" || true
-    done < "$state_file"
-    rm -f "$state_file"
-  fi
+  restore_active_units /run/asterisk-node-manager-upgrade-active-units
+fi
+
+if [ "$1" = abort-deconfigure ]; then
+  restore_active_units /run/asterisk-node-manager-deconfigure-active-units
 fi
 
 exit 0
