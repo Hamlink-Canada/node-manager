@@ -33,6 +33,7 @@
             <ul class="dropdown-menu" aria-labelledby="nodesMenu">
               <li><a class="dropdown-item" href="{{ url_for('index') }}">Overview</a></li>
               <li><a class="dropdown-item" href="{{ url_for('peers_page') }}">Peer mappings</a></li>
+              <li><a class="dropdown-item" href="{{ url_for('blocklists_page') }}">Incoming blocklists</a></li>
               {% if is_writer() %}<li><a class="dropdown-item" href="{{ url_for('node_setup') }}">Guided node setup</a></li>{% endif %}
             </ul>
           </li>
@@ -53,6 +54,7 @@
             <button class="nav-link dropdown-toggle" type="button" id="toolsMenu" data-bs-toggle="dropdown" aria-expanded="false">Tools</button>
             <ul class="dropdown-menu" aria-labelledby="toolsMenu">
               <li><a class="dropdown-item" href="{{ url_for('files') }}">Configuration files</a></li>
+              <li><a class="dropdown-item" href="{{ url_for('ami_accounts_page') }}">AMI accounts</a></li>
               <li><a class="dropdown-item" href="{{ url_for('asterisk_control_page') }}">Asterisk Control</a></li>
               <li><a class="dropdown-item" href="{{ url_for('diagnostics') }}">Diagnostics</a></li>
               <li><a class="dropdown-item" href="{{ url_for('changes_page') }}">Recent changes</a></li>

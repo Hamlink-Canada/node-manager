@@ -2,7 +2,7 @@ from asterisk_node_manager import cli
 from asterisk_node_manager.config import Settings
 from asterisk_node_manager.database import session_factory
 from asterisk_node_manager.configuration import node_config_values
-from asterisk_node_manager.models import CustomValue, Node, PeerMapping
+from asterisk_node_manager.models import CustomLine, CustomValue, Node, PeerMapping, Setting
 from asterisk_node_manager.generate import render_database
 import pytest
 from asterisk_node_manager.migrate import upgrade_database
@@ -46,6 +46,46 @@ def test_import_commit_maps_known_fields_and_regenerates(monkeypatch, tmp_path):
             assert session.query(CustomValue).filter_by(
                 file_name="rpt.conf", section="1234", key="customoption").one().value == "kept"
         assert "customoption = kept" in render_database(settings.database)["rpt.conf"].decode()
+    finally:
+        sessions.kw["bind"].dispose()
+
+
+def test_import_commit_includes_manager_accounts_and_repeated_source_permits(monkeypatch, tmp_path):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / "manager.conf").write_text(
+        "[general]\nenabled=yes\nport=5038\nbindaddr=0.0.0.0\n"
+        "[remote-client]\nsecret=keep-this-secret\nread=system\nwrite=command\n"
+        "permit=192.0.2.10/32\npermit=2001:db8::10/128\n"
+    )
+    (source / "custom-extra.conf").write_text("[general]\ncustom-option=preserved\n")
+    with sqlite3.connect(source / "astdb.sqlite3") as astdb:
+        astdb.execute("CREATE TABLE astdb (key TEXT PRIMARY KEY, value TEXT)")
+        astdb.execute("INSERT INTO astdb VALUES ('/denylist/1234/2345', 'blocked')")
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *args: None)
+
+    assert cli._import_config(source, True, settings) == 0
+
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            secret = session.query(CustomValue).filter_by(
+                file_name="manager.conf", section="remote-client", key="secret").one()
+            assert secret.value == "keep-this-secret"
+            assert secret.secret is True
+            extra_lines = session.query(CustomLine).filter_by(
+                file_name="custom-extra.conf", section="general").all()
+            assert any(line.content == "custom-option=preserved" for line in extra_lines)
+            assert session.get(Setting, "denylist:1234") is None
+            assert session.get(Setting, "denylist_pending:1234:2345") is None
+        manager = render_database(settings.database)["manager.conf"].decode()
+        assert "[remote-client]" in manager
+        assert "secret = keep-this-secret" in manager
+        assert "permit=192.0.2.10/32" in manager
+        assert "permit=2001:db8::10/128" in manager
+        assert "bindaddr = 0.0.0.0" in manager
     finally:
         sessions.kw["bind"].dispose()
 
@@ -161,6 +201,43 @@ def test_import_rejects_node_ids_with_fewer_than_four_digits(monkeypatch, tmp_pa
 
     assert cli._import_config(source, True, settings) == 2
     assert not settings.database.exists()
+
+
+def test_import_does_not_reuse_node_with_pending_blocklist_cleanup(monkeypatch, tmp_path):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / "rpt.conf").write_text("[1234]\nrxchannel=Local/pseudo\n")
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", lambda *args: None)
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Setting(key="denylist_pending:1234:54321", value='{"action": "delete"}'))
+
+    assert cli._import_config(source, True, settings) == 2
+    with sessions() as db:
+        assert db.query(Node).filter_by(node_number=1234).one_or_none() is None
+    sessions.kw["bind"].dispose()
+
+
+@pytest.mark.parametrize("filename", ["simpleusb.conf", "usbradio.conf"])
+def test_import_usb_file_does_not_reuse_node_with_pending_blocklist_cleanup(
+        monkeypatch, tmp_path, filename):
+    source = tmp_path / "existing"
+    source.mkdir()
+    (source / filename).write_text("[1234]\nrxdemod=speaker\n")
+    settings = Settings(database=tmp_path / "manager.sqlite3", asterisk_directory=tmp_path / "asterisk")
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    upgrade_database(settings.database)
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Setting(key="denylist_pending:1234:54321", value='{"action": "delete"}'))
+
+    assert cli._import_config(source, True, settings) == 2
+    with sessions() as db:
+        assert db.query(Node).filter_by(node_number=1234).one_or_none() is None
+    sessions.kw["bind"].dispose()
 
 
 def test_imported_codec_directives_keep_source_order_when_regenerated(monkeypatch, tmp_path):
@@ -302,3 +379,35 @@ def test_peer_mapping_change_rolls_back_when_configuration_publish_fails(monkeyp
     with sessions() as db:
         assert db.get(PeerMapping, "12345").resolved_address == "192.0.2.25"
     sessions.kw["bind"].dispose()
+
+
+def test_cli_restore_queues_removed_and_restored_blocklist_entries(database, monkeypatch, tmp_path, capsys):
+    settings = Settings(database=database, asterisk_directory=tmp_path / "asterisk")
+    backup = tmp_path / "backup.sqlite3"
+    upgrade_database(backup)
+    with session_factory(backup).begin() as db:
+        db.add(Setting(key="denylist:1234", value='{"2345": "from backup"}'))
+    with session_factory(database).begin() as db:
+        db.add(Setting(key="denylist:1234", value='{"3456": "added since backup"}'))
+    published = {}
+
+    def publish(directory, files):
+        assert directory == settings.asterisk_directory
+        published.update(files)
+
+    monkeypatch.setattr("asterisk_node_manager.writer._replace_files", publish)
+    monkeypatch.setattr(cli, "require_encryption_key", lambda _key: None)
+    monkeypatch.setattr(cli, "load_settings", lambda _path=None: settings)
+    monkeypatch.setattr(cli, "_require_root", lambda: None)
+    monkeypatch.setattr("sys.argv", ["astnode", "restore", str(backup)])
+
+    assert cli.main() == 0
+
+    assert "2 blocklist change(s) are pending Asterisk reconciliation" in capsys.readouterr().out
+    assert "manager.conf" in published
+    with session_factory(database)() as db:
+        assert db.get(Setting, "denylist:1234").value == '{"2345": "from backup"}'
+        assert db.get(Setting, "denylist_pending:1234:2345").value == '{"action": "put"}'
+        assert db.get(Setting, "denylist_pending:1234:3456").value == '{"action": "delete"}'
+    with session_factory(backup)() as db:
+        assert db.get(Setting, "denylist_pending:1234:2345") is None

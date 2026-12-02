@@ -39,7 +39,8 @@ def parse_config(filename: str, text: str) -> tuple[dict[str, dict[str, str]], d
                 key, value = match.groups()
                 value, comment = _split_inline_comment(value)
                 if key.strip().lower() in {
-                    "allow", "disallow", "exten", "load", "noload", "register", "require", "same",
+                    "allow", "deny", "disallow", "exten", "load", "noload", "permit",
+                    "register", "require", "same",
                 }:
                     preserved.setdefault(section, []).append(line)
                 else:

@@ -7,12 +7,14 @@ import os
 import grp
 import pwd
 import re
+import json
 import sqlite3
 import tempfile
 import sys
 from collections import Counter
 from pathlib import Path
 
+from .blocklists import blocklist_state, queue_blocklist_reconciliation
 from .config import load_settings
 from .encryption import require_encryption_key
 from .database import (database_write_lock, restore_sqlite_snapshot, session_factory,
@@ -21,7 +23,7 @@ from .asterisk_config import (expand_asterisk_inheritance, is_asterisk_include,
                               is_secret_key, parse_config)
 from .migrate import upgrade_database, validate_database_backup
 from .models import (Change, ConfigValue, CustomLine, CustomValue, Network, Node,
-                     PeerMapping, SimpleUSBSettings, USBRadioSettings)
+                     PeerMapping, Setting, SimpleUSBSettings, USBRadioSettings)
 from .peers import (format_peer_endpoint, normalize_peer_mapping,
                     refresh_dns_mappings_unlocked)
 from .configuration import (NODE_CONFIG_FIELDS, apply_interface_config_values,
@@ -41,7 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     backup.add_argument("path", type=Path)
     restore = commands.add_parser("restore", help="Restore SQLite database from a path")
     restore.add_argument("path", type=Path)
-    importer = commands.add_parser("import", help="Preview or import existing Asterisk configuration")
+    importer = commands.add_parser(
+        "import", help="Preview or import all .conf files, including manager.conf (not AstDB)")
     importer.add_argument("config_directory", type=Path)
     importer.add_argument("--commit", action="store_true", help="Commit the displayed import plan")
     writers = commands.add_parser("writers", help="Manage users who may change configuration through the web app")
@@ -116,8 +119,14 @@ def main() -> int:
             print(f"Not a valid Asterisk Node Manager backup: {args.path}", file=sys.stderr)
             return 2
         settings.database.parent.mkdir(parents=True, exist_ok=True)
+        blocklist_reconciliation = []
         with database_write_lock(settings.database):
             previous = sqlite_snapshot(settings.database) if settings.database.exists() else None
+            if previous is not None:
+                with session_factory(settings.database)() as db:
+                    previous_blocklists, previous_blocklist_pending = blocklist_state(db)
+            else:
+                previous_blocklists, previous_blocklist_pending = {}, set()
             fd, temp_name = tempfile.mkstemp(prefix=".node-manager-restore-", suffix=".sqlite3",
                                              dir=settings.database.parent)
             os.close(fd)
@@ -144,6 +153,9 @@ def main() -> int:
                         os.chmod(restored, 0o640)
                 os.replace(restored, settings.database)
                 upgrade_database(settings.database)
+                with session_factory(settings.database).begin() as db:
+                    blocklist_reconciliation = queue_blocklist_reconciliation(
+                        db, previous_blocklists, previous_blocklist_pending)
                 from .generate import render_database
                 from .writer import _replace_files
                 _replace_files(settings.asterisk_directory, render_database(
@@ -160,6 +172,8 @@ def main() -> int:
                     previous.unlink(missing_ok=True)
                 restored.unlink(missing_ok=True)
         print(f"Database restored from {args.path} and configuration regenerated")
+        if blocklist_reconciliation:
+            print(f"{len(blocklist_reconciliation)} blocklist change(s) are pending Asterisk reconciliation")
         return 0
     if args.command == "writers":
         if args.action == "list":
@@ -293,7 +307,7 @@ def _import_config(path: Path, commit: bool, settings) -> int:
         print(f"Configuration directory not found: {path}", file=sys.stderr)
         return 2
     files = sorted(item for item in path.glob("*.conf") if item.is_file())
-    print(f"Import preview: {len(files)} configuration files found in {path}")
+    print(f"Import preview: {len(files)} .conf files found in {path}; AstDB is not imported")
     recognized = 0
     preserved = 0
     for item in files:
@@ -323,6 +337,26 @@ def _import_config(path: Path, commit: bool, settings) -> int:
                       file=sys.stderr)
                 return 2
     upgrade_database(settings.database)
+    incoming_node_numbers = {
+        number for item in files if item.name in {"rpt.conf", "simpleusb.conf", "usbradio.conf"}
+        for section in parse_config(item.name, item.read_text(errors="replace"))[0]
+        if (number := _node_number_from_section(section)) is not None
+    }
+    with session_factory(settings.database)() as db:
+        for node_number in incoming_node_numbers:
+            if db.query(Node.id).filter_by(node_number=node_number).first() is not None:
+                continue
+            pending_rows = db.query(Setting).filter(
+                Setting.key.like(f"denylist_pending:{node_number}:%")).all()
+            for row in pending_rows:
+                try:
+                    action = json.loads(row.value).get("action")
+                except (TypeError, json.JSONDecodeError, AttributeError):
+                    continue
+                if action == "delete":
+                    print(f"Node ID {node_number} still has pending blocklist cleanup; "
+                          "retry Asterisk updates before reusing it.", file=sys.stderr)
+                    return 2
     with session_factory(settings.database)() as db:
         for item in files:
             values, lines = parse_config(item.name, item.read_text(errors="replace"))

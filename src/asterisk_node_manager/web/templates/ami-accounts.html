@@ -1,0 +1,117 @@
+{% extends "layout.html" %}
+{% block title %}AMI accounts · Asterisk Node Manager{% endblock %}
+{% block content %}
+<div class="mb-4"><p class="text-uppercase text-primary fw-semibold small mb-1">Asterisk control interface</p><h1 class="h2 mb-1">AMI accounts</h1><p class="text-body-secondary mb-0">Manage external Asterisk Manager Interface clients. These accounts are separate from Node Manager web logins.</p></div>
+{% if one_time_secret %}<div class="alert alert-success" role="status"><strong>AMI secret for {{ one_time_secret[0] }} (shown once):</strong> <code>{{ one_time_secret[1] }}</code><p class="mb-0 mt-2">Copy this secret now. It will not be shown again.</p></div>{% endif %}
+
+<section class="card shadow-sm mb-4">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">AMI listener</h2></div>
+  <div class="card-body">
+    {% if is_writer() %}
+    <form method="post" action="{{ url_for('save_ami_listener') }}" class="row g-3 align-items-end">
+      <div class="col-sm-3"><label class="form-label" for="ami-enabled">Listener</label><select class="form-select" id="ami-enabled" name="enabled"><option value="yes" {% if enabled %}selected{% endif %}>Enabled</option><option value="no" {% if not enabled %}selected{% endif %}>Disabled</option></select></div>
+      <div class="col-sm-3"><label class="form-label" for="ami-port">Port</label><input class="form-control" id="ami-port" name="port" type="number" min="1" max="65535" value="{{ port }}" required></div>
+      <div class="col-sm-6"><label class="form-label" for="ami-bindaddr">Bind address</label><input class="form-control font-monospace" id="ami-bindaddr" name="bindaddr" value="{{ bindaddr }}" required><div class="form-text">Defaults to 127.0.0.1. Remote binding requires a source network on every AMI account.</div></div>
+      <div class="col-12"><button class="btn btn-primary" type="submit">Save listener</button></div>
+    </form>
+    {% else %}<p class="mb-0">{{ 'Enabled' if enabled else 'Disabled' }} on <code>{{ bindaddr }}:{{ port }}</code></p>{% endif %}
+    <div class="alert alert-danger mt-3 mb-0" role="note"><strong>Remote AMI uses plain TCP.</strong> TLS setup is not included. AMI credentials and messages are not encrypted in transit, so expose a remote listener only on a trusted network or VPN and restrict each account to its client source address.</div>
+  </div>
+</section>
+
+{% if remote_listener and unrestricted_accounts %}<div class="alert alert-danger" role="alert"><strong>Remote account source restrictions are missing:</strong> {{ unrestricted_accounts|join(', ') }}. Add a permitted client address or network to each account before relying on this listener.</div>{% endif %}
+
+<section class="card shadow-sm mb-4">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Accounts</h2></div>
+  {% if accounts %}
+  <div class="accordion accordion-flush" id="ami-account-list">
+    {% for account in accounts %}
+    {% set account_id = 'ami-account-' ~ loop.index %}
+    <div class="accordion-item">
+      <h3 class="accordion-header"><button class="accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#{{ account_id }}" aria-expanded="false" aria-controls="{{ account_id }}"><span class="font-monospace">{{ account.username }}</span><span class="badge text-bg-secondary ms-3">{{ 'Secret set' if account.has_secret else 'Secret missing' }}</span></button></h3>
+      <div id="{{ account_id }}" class="accordion-collapse collapse" data-bs-parent="#ami-account-list">
+        <div class="accordion-body">
+          {% if is_writer() %}
+          <form method="post" action="{{ url_for('update_ami_account', username=account.username) }}" class="ami-permissions-form">
+            <div class="row g-4">
+              <div class="col-lg-6"><h4 class="h6">Read permissions <span class="text-body-secondary fw-normal">(events)</span></h4><div class="row row-cols-1 row-cols-md-2 g-2">
+                {% for permission in permissions %}<div class="col"><label class="form-check"><input class="form-check-input ami-permission" type="checkbox" name="read" value="{{ permission }}" {% if permission in account.read_permissions %}checked{% endif %}><span class="form-check-label">{{ permission }}</span> <button class="help-tip text-primary" type="button" aria-label="{{ permission_details[permission] }}" title="{{ permission_details[permission] }}" data-bs-toggle="tooltip">ⓘ</button></label></div>{% endfor %}
+              </div></div>
+              <div class="col-lg-6"><h4 class="h6">Write permissions <span class="text-body-secondary fw-normal">(actions)</span></h4><div class="row row-cols-1 row-cols-md-2 g-2">
+                {% for permission in permissions %}<div class="col"><label class="form-check"><input class="form-check-input ami-permission" type="checkbox" name="write" value="{{ permission }}" {% if permission in account.write_permissions %}checked{% endif %}><span class="form-check-label">{{ permission }}</span> <button class="help-tip text-primary" type="button" aria-label="{{ permission_details[permission] }}" title="{{ permission_details[permission] }}" data-bs-toggle="tooltip">ⓘ</button></label></div>{% endfor %}
+              </div></div>
+              <div class="col-md-8"><label class="form-label" for="ami-permit-{{ loop.index }}">Allowed client sources</label><textarea class="form-control font-monospace" id="ami-permit-{{ loop.index }}" name="permit" rows="2" placeholder="192.0.2.10/32">{{ account.permit }}</textarea><div class="form-text">Enter one IPv4 or IPv6 address or CIDR network per line.</div></div>
+              <div class="col-md-4 d-flex align-items-end"><label class="form-check mb-2"><input class="form-check-input" type="checkbox" name="rotate_secret" value="yes"><span class="form-check-label">Generate and rotate secret</span></label></div>
+            </div>
+            <div class="alert alert-danger mt-3 mb-3 ami-risk-warning" role="alert" hidden><strong>High privilege:</strong> the <code>command</code> write class can run Asterisk CLI commands. <code>all</code> grants every class; when used for write permissions, it includes <code>command</code> access. Select these only for clients you trust with those capabilities.</div>
+            <div class="d-flex gap-2 mt-3"><button class="btn btn-primary" type="submit">Save {{ account.username }}</button></div>
+          </form>
+          <form method="post" action="{{ url_for('delete_ami_account', username=account.username) }}" class="mt-3 ami-delete-form" data-confirm="Delete AMI account {{ account.username }}?"><button class="btn btn-sm btn-outline-danger" type="submit">Delete account</button></form>
+          {% else %}<p>Read: <code>{{ account.read or 'none' }}</code><br>Write: <code>{{ account.write or 'none' }}</code><br>Allowed source: <code>{{ account.permit or 'not restricted' }}</code></p>{% endif %}
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}<div class="card-body text-body-secondary">No AMI accounts are configured.</div>{% endif %}
+</section>
+
+{% if is_writer() %}
+<section class="card shadow-sm mb-4">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Add an AMI account</h2></div>
+  <div class="card-body">
+    <form method="post" action="{{ url_for('create_ami_account') }}" class="ami-permissions-form">
+      <div class="row g-3"><div class="col-md-6"><label class="form-label" for="ami-username">Username</label><input class="form-control" id="ami-username" name="username" pattern="[A-Za-z0-9_.@-]{1,80}" maxlength="80" required></div><div class="col-md-6"><label class="form-label" for="ami-new-permit">Allowed client sources</label><textarea class="form-control font-monospace" id="ami-new-permit" name="permit" rows="2" placeholder="192.0.2.10/32"></textarea><div class="form-text">Enter one IPv4 or IPv6 address or CIDR network per line; required for a remote listener.</div></div></div>
+      <div class="row g-4 mt-1">
+        <div class="col-lg-6"><h3 class="h6">Read permissions <span class="text-body-secondary fw-normal">(events)</span></h3><div class="row row-cols-1 row-cols-md-2 g-2">{% for permission in permissions %}<div class="col"><label class="form-check"><input class="form-check-input ami-permission" type="checkbox" name="read" value="{{ permission }}"><span class="form-check-label">{{ permission }}</span> <button class="help-tip text-primary" type="button" aria-label="{{ permission_details[permission] }}" title="{{ permission_details[permission] }}" data-bs-toggle="tooltip">ⓘ</button></label></div>{% endfor %}</div></div>
+        <div class="col-lg-6"><h3 class="h6">Write permissions <span class="text-body-secondary fw-normal">(actions)</span></h3><div class="row row-cols-1 row-cols-md-2 g-2">{% for permission in permissions %}<div class="col"><label class="form-check"><input class="form-check-input ami-permission" type="checkbox" name="write" value="{{ permission }}"><span class="form-check-label">{{ permission }}</span> <button class="help-tip text-primary" type="button" aria-label="{{ permission_details[permission] }}" title="{{ permission_details[permission] }}" data-bs-toggle="tooltip">ⓘ</button></label></div>{% endfor %}</div></div>
+      </div>
+      <div class="alert alert-danger mt-3 mb-3 ami-risk-warning" role="alert" hidden><strong>High privilege:</strong> the <code>command</code> write class can run Asterisk CLI commands. <code>all</code> grants every class; when used for write permissions, it includes <code>command</code> access. Select these only for clients you trust with those capabilities.</div>
+      <button class="btn btn-primary mt-2" type="submit">Create account and generate secret</button>
+    </form>
+  </div>
+</section>
+{% endif %}
+
+<section class="card shadow-sm">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Apply AMI changes</h2></div>
+  <div class="card-body"><p>Saving updates generated <code>manager.conf</code>. Asterisk keeps using its active configuration until it is reloaded.</p>{% if ami_pending %}<div class="alert alert-warning">AMI changes are saved but have not been applied yet.</div>{% endif %}{% if is_writer() %}<button class="btn btn-outline-primary" type="button" id="reload-ami">Reload AMI configuration</button><div class="small mt-2" id="ami-reload-result" role="status"></div>{% else %}<p class="mb-0">Ask a configuration writer to reload AMI after changes.</p>{% endif %}</div>
+</section>
+<script>
+  document.querySelectorAll(".ami-delete-form").forEach((form) => {
+    form.addEventListener("submit", (event) => {
+      if (!window.confirm(form.dataset.confirm)) event.preventDefault();
+    });
+  });
+  document.querySelectorAll(".ami-permissions-form").forEach((form) => {
+    const warning = form.querySelector(".ami-risk-warning");
+    const updateWarning = () => {
+      warning.hidden = !Array.from(form.querySelectorAll(".ami-permission:checked"))
+        .some((input) => input.value === "command" || input.value === "all");
+    };
+    form.addEventListener("change", updateWarning);
+    updateWarning();
+  });
+  const reloadButton = document.querySelector("#reload-ami");
+  if (reloadButton) reloadButton.addEventListener("click", async () => {
+    if (!window.confirm("Reload Asterisk Manager Interface configuration now?")) return;
+    const result = document.querySelector("#ami-reload-result");
+    reloadButton.disabled = true;
+    result.textContent = "Submitting operation…";
+    try {
+      const response = await fetch("{{ url_for('submit_live_operation') }}", {
+        method: "POST", headers: {"Content-Type": "application/json", "Accept": "application/json"},
+        body: JSON.stringify({driver: "asterisk", operation: "reload_manager"})
+      });
+      const task = await response.json();
+      if (!response.ok) throw new Error(task.error || "Could not submit the reload operation.");
+      result.textContent = "Operation queued…";
+      const status = await pollLiveTask(task.task_id, result, true);
+      if (status !== "succeeded") reloadButton.disabled = false;
+    } catch (error) {
+      result.textContent = error.message;
+      reloadButton.disabled = false;
+    }
+  });
+</script>
+{% endblock %}

@@ -2,6 +2,7 @@ import hashlib
 import json
 from io import BytesIO
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from sqlalchemy import event, func, select
@@ -1015,6 +1016,37 @@ def test_web_database_backup_and_restore_reverts_later_changes(tmp_path):
         _dispose(sessions, settings.database)
 
 
+def test_backup_restore_queues_blocklist_changes_from_restored_database(tmp_path, monkeypatch):
+    from asterisk_node_manager import web
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist:1000", value=json.dumps({"1234": "blocked before backup"})))
+        backup = client.get("/backup")
+        assert backup.status_code == 200
+        with sessions.begin() as db:
+            db.get(Setting, "denylist:1000").value = "{}"
+
+        monkeypatch.setattr(web, "_apply_blocklist_change",
+                            lambda *_args, **_kwargs: "simulated Asterisk outage")
+        restored = client.post("/restore", data={
+            "database": (BytesIO(backup.data), "backup.sqlite3")
+        }, content_type="multipart/form-data")
+        assert restored.status_code == 302
+        with sessions() as db:
+            pending = db.get(Setting, "denylist_pending:1000:1234")
+            assert pending is not None and pending.value == '{"action": "put"}'
+    finally:
+        _dispose(sessions, settings.database)
+
+
 def test_restore_keeps_existing_restart_requirement_when_ports_match(tmp_path):
     settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
                         demo_output_directory=tmp_path / "generated")
@@ -1067,6 +1099,16 @@ def test_pending_apply_ack_does_not_delete_a_concurrent_publication(tmp_path):
         pending = json.loads(db.get(Setting, "asterisk_apply_pending").value)
     assert injected
     assert pending["generation"] == publication["generation"]
+
+
+def test_restart_ack_clears_restart_required_state(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    state = _mark_pending_apply(settings.database, "restart")
+    _acknowledge_pending_apply(settings.database, "restart", state["generation"])
+    with session_factory(settings.database)() as db:
+        assert db.get(Setting, "asterisk_apply_pending") is None
 
 
 def test_restart_waiting_update_does_not_overwrite_a_newer_publication(tmp_path):
@@ -1348,6 +1390,32 @@ def test_advanced_simpleusb_file_editor_saves_known_and_unknown_fields(tmp_path)
             custom = session.query(CustomValue).filter_by(
                 file_name="simpleusb.conf", section="1000", key="customdriveroption").one()
             assert custom.value == "kept"
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_usb_editor_cannot_recreate_node_with_pending_blocklist_cleanup(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist_pending:9876:54321", value='{"action": "delete"}'))
+        content = "[9876]\nrxmixerset=500\n"
+        preview = client.post("/files/simpleusb.conf", data={"action": "preview", "content": content})
+        assert preview.status_code == 200
+        committed = client.post("/files/simpleusb.conf", data={
+            "action": "commit", "confirmed": "yes", "content": content,
+            "preview_hash": hashlib.sha256(content.encode()).hexdigest(),
+        })
+        assert committed.status_code == 400
+        with sessions() as db:
+            assert db.query(Node).filter_by(node_number=9876).one_or_none() is None
+            assert db.get(Setting, "denylist_pending:9876:54321") is not None
     finally:
         _dispose(sessions, settings.database)
 
@@ -1690,3 +1758,558 @@ def test_web_shutdown_handler_exits_for_waitress_to_close(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         web._handle_shutdown(15, None)
     assert exc_info.value.code == 0
+
+
+def test_ami_accounts_are_remote_capable_and_secrets_are_shown_once(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    created = client.post("/ami/accounts", data={
+        "username": "remote-client", "read": ["system"], "write": ["command"],
+    }, follow_redirects=True)
+    assert created.status_code == 200
+    assert b"AMI secret for remote-client (shown once):" in created.data
+    assert "no-store" in created.headers["Cache-Control"]
+    assert b"AMI secret for remote-client" not in created.headers.get("Set-Cookie", "").encode()
+    assert b"High privilege" in created.data
+
+    manager_conf = (settings.demo_output_directory / "manager.conf").read_text()
+    assert "[remote-client]" in manager_conf
+    assert "read = system" in manager_conf
+    assert "write = command" in manager_conf
+
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            secret = session.scalar(select(CustomValue).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "remote-client",
+                CustomValue.key == "secret"))
+            assert secret is not None and secret.secret
+            assert session.get(Setting, "ami_apply_pending").value == '{"generation": 1}'
+    finally:
+        _dispose(sessions, settings.database)
+
+    assert b"AMI secret for remote-client" not in client.get("/ami").data
+    rejected = client.post("/ami/listener", data={
+        "enabled": "yes", "port": "5038", "bindaddr": "192.0.2.20",
+    })
+    assert rejected.status_code == 409
+
+    unrestricted = client.post("/ami/accounts/remote-client", data={
+        "read": ["system"], "write": ["system"], "permit": "0.0.0.0/0\n::/0",
+    })
+    assert unrestricted.status_code == 400
+
+    updated = client.post("/ami/accounts/remote-client", data={
+        "read": ["system"], "write": ["all"], "permit": "192.0.2.0/24\n2001:db8::10",
+    })
+    assert updated.status_code == 302
+    enabled = client.post("/ami/listener", data={
+        "enabled": "yes", "port": "5038", "bindaddr": "192.0.2.20",
+    })
+    assert enabled.status_code == 302
+    manager_conf = (settings.demo_output_directory / "manager.conf").read_text()
+    assert "permit = 192.0.2.0/24" in manager_conf
+    assert "permit = 2001:db8::10/128" in manager_conf
+    assert manager_conf.index("deny = 0.0.0.0/0.0.0.0") < manager_conf.index("permit = 192.0.2.0/24")
+    assert manager_conf.index("deny = ::/0") < manager_conf.index("permit = 192.0.2.0/24")
+
+    client.post("/ami/listener", data={"enabled": "yes", "port": "5038", "bindaddr": "127.0.0.1"})
+    cleared = client.post("/ami/accounts/remote-client", data={"read": ["system"], "write": ["system"]})
+    assert cleared.status_code == 302
+    manager_conf = (settings.demo_output_directory / "manager.conf").read_text()
+    assert "permit = " not in manager_conf
+    remote_client_section = manager_conf.split("[remote-client]", 1)[1].split("\n[", 1)[0]
+    assert "deny = 0.0.0.0/0.0.0.0" not in remote_client_section
+    assert "deny = ::/0" not in remote_client_section
+
+
+def test_ami_permission_normalization_expands_all_consistently():
+    from asterisk_node_manager.web import AMI_PERMISSION_DETAILS, _normalize_ami_permissions
+
+    all_permissions = set(AMI_PERMISSION_DETAILS) - {"all"}
+    assert _normalize_ami_permissions("all") == all_permissions
+    assert _normalize_ami_permissions("all,command") == all_permissions
+    assert _normalize_ami_permissions("<none>") == set()
+
+
+def test_ami_account_mutations_keep_inherited_source_section_identity(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="read",
+                               value="system", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="write",
+                               value="none", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="client(defaults)", key="secret",
+                               value="secret", secret=True))
+
+        updated = client.post("/ami/accounts/client", data={"read": ["call"], "write": ["command"]})
+        assert updated.status_code == 302
+        with sessions() as db:
+            assert db.scalar(select(CustomValue.value).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "client(defaults)",
+                CustomValue.key == "read")) == "call"
+            assert db.scalar(select(CustomValue.value).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "client(defaults)",
+                CustomValue.key == "write")) == "command"
+            assert db.scalar(select(CustomValue.value).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "defaults(!)",
+                CustomValue.key == "read")) == "system"
+
+        deleted = client.post("/ami/accounts/client/delete")
+        assert deleted.status_code == 302
+        with sessions() as db:
+            assert db.scalar(select(CustomValue.id).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "defaults(!)")) is not None
+            assert db.scalar(select(CustomValue.id).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "client(defaults)")) is None
+        assert "[client]" not in (settings.demo_output_directory / "manager.conf").read_text()
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_ami_true_remote_listener_requires_a_source_network(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(CustomValue(file_name="manager.conf", section="general", key="enabled",
+                               value=" true ", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="general", key="bindaddr",
+                               value="192.0.2.10", secret=False))
+        response = client.post("/ami/accounts", data={
+            "username": "remote-client", "read": ["system"],
+        })
+        assert response.status_code == 400
+        allowed = client.post("/ami/accounts", data={
+            "username": "remote-client", "read": ["system"],
+            "permit": "192.0.2.0/24",
+        })
+        assert allowed.status_code == 200
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_ami_reload_only_clears_the_generation_it_captured(tmp_path):
+    from asterisk_node_manager.web import _acknowledge_ami_apply, _mark_ami_apply_pending
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            _mark_ami_apply_pending(db)
+        _acknowledge_ami_apply(settings.database, 1)
+        with sessions.begin() as db:
+            row = db.get(Setting, "ami_apply_pending")
+            assert row is None
+            _mark_ami_apply_pending(db)
+        _acknowledge_ami_apply(settings.database, 1)
+        with sessions() as db:
+            assert db.get(Setting, "ami_apply_pending").value == '{"generation": 2}'
+        _acknowledge_ami_apply(settings.database, 2)
+        with sessions() as db:
+            assert db.get(Setting, "ami_apply_pending") is None
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_ami_pending_is_acknowledged_only_when_runtime_readback_matches(tmp_path, monkeypatch):
+    from asterisk_node_manager import web
+    from asterisk_node_manager.web import _ami_runtime_matches, _mark_ami_apply_pending
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        asterisk_socket=tmp_path / "asterisk.ctl")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="read",
+                               value="none", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="write",
+                               value="none", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="remote-client(defaults)", key="secret",
+                               value="secret", secret=True))
+            db.add(CustomLine(file_name="manager.conf", section="__node_manager_apply_1(!)",
+                              line_number=1, content="; consumed marker-name template", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="marker-child(__node_manager_apply_1)",
+                              line_number=1, content="; concrete child", is_default=False))
+            _mark_ami_apply_pending(db)
+        settings_output = "Manager (AMI): yes\nTCP Bindaddress: 127.0.0.1:5038\n"
+        users_output = "\nusername\n--------\nremote-client\n-------------------\n1 manager users configured.\n"
+
+        class FakeAsteriskSocket:
+            def __init__(self, _path):
+                pass
+
+            def run(self, command):
+                nonlocal users_output
+                if command == "manager show users":
+                    return users_output
+                if command == "manager show user remote-client":
+                    return "secret: <Set>\nread perm: <none>\nwrite perm: <none>\n"
+                return settings_output if command == "manager show settings" else users_output
+
+        class FakeListenerSocket:
+            ready = True
+
+            def __init__(self, *_args):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def connect(self, _address):
+                if not self.ready:
+                    raise OSError("listener failed to bind")
+
+            def recv(self, _size):
+                return b"Asterisk Call Manager/5.0\r\n"
+
+        monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+        monkeypatch.setattr(web.socket, "socket", FakeListenerSocket)
+        users_output = ("\nusername\n--------\nremote-client\n"
+                        "__node_manager_apply_1\n-------------------\n2 manager users configured.\n")
+        assert _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        users_output = users_output.replace("2 manager users configured.",
+                                            "3 manager users configured.")
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        users_output = ("\nusername\n--------\nremote-client\n"
+                        "__node_manager_apply_1\n-------------------\n2 manager users configured.\n")
+        FakeListenerSocket.ready = False
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        FakeListenerSocket.ready = True
+        original_run = FakeAsteriskSocket.run
+
+        def stale_permissions(self, command):
+            if command == "manager show user remote-client":
+                return "secret: <Set>\nread perm: system\nwrite perm: <none>\n"
+            return original_run(self, command)
+
+        monkeypatch.setattr(FakeAsteriskSocket, "run", stale_permissions)
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        monkeypatch.setattr(FakeAsteriskSocket, "run", original_run)
+        users_output = "There are no manager users.\n"
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 1)
+        assert not _ami_runtime_matches(settings.database, settings.asterisk_socket, 2)
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_ami_acl_cleanup_recognizes_imported_generated_rules_and_keeps_manual_denies(tmp_path):
+    from asterisk_node_manager.web import _replace_ami_source_acl
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    create_app(settings)
+    sessions = session_factory(settings.database)
+    marker = "; node-manager-managed-ami-source-acl"
+    try:
+        with sessions.begin() as db:
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=1,
+                              content="deny = 0.0.0.0/0.0.0.0", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=2,
+                              content="deny = ::/0", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=3,
+                              content="permit = 192.0.2.10/32", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=4,
+                              content=f"deny = 0.0.0.0/0.0.0.0 {marker}", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="account", line_number=5,
+                              content="deny = 0.0.0.0/0.0.0.0 ; manual rule", is_default=False))
+            _replace_ami_source_acl(db, "account", ["192.0.2.0/24"])
+        with sessions() as db:
+            rows = db.scalars(select(CustomLine).where(
+                CustomLine.file_name == "manager.conf", CustomLine.section == "account",
+                CustomLine.is_default.is_(False))).all()
+            marked = [row for row in rows if marker in row.content]
+            assert len(marked) == 2
+            assert all(row.line_number >= 10**6 for row in marked)
+            assert any("manual rule" in row.content for row in rows)
+        with sessions.begin() as db:
+            _replace_ami_source_acl(db, "account", [])
+        with sessions() as db:
+            rows = db.scalars(select(CustomLine).where(
+                CustomLine.file_name == "manager.conf", CustomLine.section == "account",
+                CustomLine.is_default.is_(False))).all()
+            assert [row.content for row in rows] == ["deny = 0.0.0.0/0.0.0.0 ; manual rule"]
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_deleted_node_keeps_failed_blocklist_cleanup_retryable(tmp_path, monkeypatch):
+    from asterisk_node_manager import web
+    from asterisk_node_manager.live_operations.base import OperationError
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=False,
+                        asterisk_directory=tmp_path / "asterisk",
+                        asterisk_socket=tmp_path / "asterisk.ctl",
+                        writer_allowlist=tmp_path / "writers",
+                        secret_key_file=tmp_path / "secret")
+    from asterisk_node_manager.migrate import upgrade_database
+    upgrade_database(settings.database)
+    settings.secret_key_file.write_text("test-secret-key")
+    settings.writer_allowlist.write_text("testuser\n")
+    monkeypatch.setattr(web, "_request_authentication", lambda _settings, _user, _password: True)
+    monkeypatch.setattr(web, "_regenerate_or_503", lambda _settings: None)
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login", data={"username": "testuser", "password": "password"})
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        db.add(Node(node_number=4321, name="Test node"))
+        db.add(Setting(key="denylist:4321", value=json.dumps({"12345": "reason"})))
+        db.add(CustomValue(file_name="manager.conf", section="4321", key="secret",
+                           value="account-secret", secret=True))
+    with sessions() as db:
+        node_id = db.scalar(select(Node.id).where(Node.node_number == 4321))
+    calls = []
+
+    class FakeAsteriskSocket:
+        def __init__(self, path):
+            self.path = path
+
+        def run(self, command):
+            calls.append(command)
+            if len(calls) == 1:
+                raise OperationError("socket unavailable")
+            if command.startswith("database get"):
+                return "Database entry not found."
+
+    monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+    removed = client.post(f"/nodes/{node_id}/delete", follow_redirects=True)
+    assert removed.status_code == 200
+    with sessions() as db:
+        assert db.scalar(select(Node.id).where(Node.node_number == 4321)) is None
+        assert db.get(Setting, "denylist:4321") is None
+        assert json.loads(db.get(Setting, "denylist_pending:4321:12345").value) == {"action": "delete"}
+        assert db.query(CustomValue).filter_by(
+            file_name="manager.conf", section="4321", key="secret").one().value == "account-secret"
+    page = client.get("/blocklists")
+    assert b"Retry Asterisk cleanup" in page.data
+    retried = client.post("/blocklists/4321/sync", follow_redirects=True)
+    assert retried.status_code == 200
+    with sessions() as db:
+        assert db.get(Setting, "denylist_pending:4321:12345") is None
+    assert calls.count("database del denylist 4321/12345") == 2
+    _dispose(sessions, settings.database)
+
+
+def test_ami_delete_confirmation_does_not_interpolate_username_as_javascript(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    malicious_name = "x');alert(1)//"
+    try:
+        with sessions.begin() as db:
+            for key, value in (("secret", "hidden"), ("read", "system")):
+                db.add(CustomValue(file_name="manager.conf", section=malicious_name,
+                                   key=key, value=value, secret=(key == "secret")))
+        response = client.get("/ami")
+    finally:
+        _dispose(sessions, settings.database)
+    assert response.status_code == 200
+    assert b"onsubmit=\"return confirm('Delete AMI account" not in response.data
+    assert b"data-confirm=\"Delete AMI account x&#39;);alert(1)//?\"" in response.data
+
+
+def test_blocklist_editor_validates_local_nodes_and_saves_reason(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+
+    response = client.post("/blocklists/1000", data={
+        "remote_node_id": "12345", "reason": "Repeated nuisance calls",
+    })
+    assert response.status_code == 302
+    page = client.get("/blocklists")
+    assert page.status_code == 200
+    assert b"12345" in page.data and b"Repeated nuisance calls" in page.data
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            entries = json.loads(session.get(Setting, "denylist:1000").value)
+            assert entries == {"12345": "Repeated nuisance calls"}
+    finally:
+        _dispose(sessions, settings.database)
+
+    assert client.post("/blocklists/1000", data={
+        "remote_node_id": "not-a-node", "reason": "bad input",
+    }).status_code == 400
+    assert client.post("/blocklists/999999", data={
+        "remote_node_id": "12345", "reason": "unknown local node",
+    }).status_code == 404
+    removed = client.post("/blocklists/1000/12345/delete")
+    assert removed.status_code == 302
+    sessions = session_factory(settings.database)
+    try:
+        with sessions() as session:
+            assert session.get(Setting, "denylist:1000") is None
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_pending_blocklist_change_survives_failed_asterisk_update_and_retries(database, monkeypatch):
+    from asterisk_node_manager import web
+    from asterisk_node_manager.live_operations.base import OperationError
+
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist_pending:4321:12345", value='{"action": "put"}'))
+        calls = []
+        db_value = None
+
+        class FakeAsteriskSocket:
+            def __init__(self, path):
+                self.path = path
+
+            def run(self, command):
+                nonlocal db_value
+                calls.append(command)
+                if len(calls) == 1:
+                    raise OperationError("socket disconnected after sending the command")
+                if command.startswith("database put"):
+                    db_value = "blocked"
+                    return "Updated database successfully"
+                return f"Value: {db_value}" if db_value else "Database entry not found."
+
+        monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+        error = web._apply_blocklist_change(database, Path("/tmp/asterisk.ctl"), False,
+                                            4321, "12345", "put")
+        assert error == "socket disconnected after sending the command"
+        with sessions() as db:
+            assert db.get(Setting, "denylist_pending:4321:12345") is not None
+
+        assert web._apply_blocklist_change(database, Path("/tmp/asterisk.ctl"), False,
+                                           4321, "12345", "put") is None
+        assert calls == [
+            "database put denylist 4321/12345 blocked",
+            "database put denylist 4321/12345 blocked",
+            "database get denylist 4321/12345",
+        ]
+        with sessions() as db:
+            assert db.get(Setting, "denylist_pending:4321:12345") is None
+    finally:
+        _dispose(sessions, database)
+
+
+def test_blocklist_pending_is_kept_when_astdb_readback_does_not_match(database, monkeypatch):
+    from asterisk_node_manager import web
+
+    sessions = session_factory(database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist_pending:4321:12345", value='{"action": "put"}'))
+
+        class FakeAsteriskSocket:
+            def __init__(self, _path):
+                pass
+
+            def run(self, _command):
+                return "Updated database successfully" if _command.startswith("database put") else "Database entry not found."
+
+        monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+        error = web._apply_blocklist_change(database, Path("/tmp/asterisk.ctl"), False,
+                                            4321, "12345", "put")
+        assert error == "Asterisk did not confirm the blocklist value."
+        with sessions() as db:
+            assert db.get(Setting, "denylist_pending:4321:12345") is not None
+    finally:
+        _dispose(sessions, database)
+
+
+def test_private_network_toggle_restores_dns_lookup_without_recreating_profile(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        profile = db.scalar(select(Network).where(Network.stable_key == "allstarlink"))
+        profile.node_lookup_method = "dns"
+        profile.dns_node_domain = "private-mode-test.example.net"
+        db.add(Node(node_number=4321, name="Test node", rxchannel="Local/pseudo"))
+    rpt = settings.demo_output_directory / "rpt.conf"
+
+    enabled = client.post("/settings", data={
+        "action": "save_private_network_mode", "private_network_mode": "true",
+    }, follow_redirects=True)
+    assert enabled.status_code == 200
+    assert b"Disable private mode" in enabled.data
+    assert "private-mode-test.example.net" not in rpt.read_text()
+    with sessions() as db:
+        assert db.get(Setting, "private_network_mode").value == "true"
+
+    disabled = client.post("/settings", data={
+        "action": "save_private_network_mode", "private_network_mode": "false",
+    }, follow_redirects=True)
+    assert disabled.status_code == 200
+    assert b"Enable private mode" in disabled.data
+    assert "dns_node_domain = private-mode-test.example.net" in rpt.read_text()
+    with sessions() as db:
+        assert db.get(Setting, "private_network_mode").value == "false"
+
+
+@pytest.mark.parametrize(("readback", "confirmed"), [
+    ("Value: blocked", False),
+    ("Database entry not found.", True),
+    ("No such entry", True),
+])
+def test_blocklist_delete_requires_absence_in_astdb(database, monkeypatch, readback, confirmed):
+    from asterisk_node_manager import web
+
+    key = "denylist_pending:4321:12345"
+    sessions = session_factory(database)
+    with sessions.begin() as db:
+        db.add(Setting(key=key, value='{"action": "delete"}'))
+    commands = []
+
+    class FakeAsteriskSocket:
+        def __init__(self, _path):
+            pass
+
+        def run(self, command):
+            commands.append(command)
+            return readback if command == "database get denylist 4321/12345" else "Deleted"
+
+    monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+
+    error = web._apply_blocklist_change(database, Path("unused"), False, 4321, "12345", "delete")
+
+    assert commands == ["database del denylist 4321/12345", "database get denylist 4321/12345"]
+    assert (error is None) == confirmed
+    with sessions() as db:
+        assert (db.get(Setting, key) is None) == confirmed

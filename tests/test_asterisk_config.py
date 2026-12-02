@@ -98,3 +98,18 @@ def test_structured_directives_ignore_indentation_and_keep_nested_arguments():
         "directive": "same", "extension": None, "priority": "n", "application": "NoOp",
         "arguments": "Connect from ${CALLERID(num)} to ${EXTEN}, channel ${CHANNEL(channeltype)}",
     }
+
+
+def test_manager_parser_keeps_interleaved_deny_and_permit_rules_in_order():
+    rules = [
+        "deny = 0.0.0.0/0",
+        "permit => 192.0.2.0/24 ; office network",
+        "deny = 192.0.2.128/25",
+        "permit = 192.0.2.150/32",
+    ]
+    values, preserved = parse_config(
+        "manager.conf", "\n".join(["[operator]", "read = system", *rules]),
+    )
+
+    assert values == {"operator": {"read": "system"}}
+    assert preserved == {"operator": rules}

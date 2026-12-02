@@ -1,7 +1,23 @@
 {% extends "layout.html" %}
 {% block title %}Settings · Asterisk Node Manager{% endblock %}
 {% block content %}
-<div class="mb-4"><p class="text-uppercase text-primary fw-semibold small mb-1">Asterisk configuration</p><h1 class="h2 mb-1">Settings</h1><p class="text-body-secondary mb-0">Manage module loading directives and the global IAX bind port.</p></div>
+<div class="mb-4"><p class="text-uppercase text-primary fw-semibold small mb-1">Asterisk configuration</p><h1 class="h2 mb-1">Settings</h1><p class="text-body-secondary mb-0">Manage network mode, module loading directives, and the global IAX bind port.</p></div>
+
+<section class="card shadow-sm mb-4">
+  <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Private network mode</h2></div>
+  <div class="card-body">
+    <p>When enabled, generated configuration omits network-profile registration, status-reporting, and DNS node-lookup settings. Peer mappings remain available for linking nodes directly.</p>
+    <div class="alert alert-info mb-3">This is a configuration mode, not a security boundary. Keep network profiles to switch back to a public network configuration when needed.</div>
+    {% if is_writer() %}
+    <form method="post" action="{{ url_for('save_settings') }}" class="d-flex flex-wrap align-items-center gap-3">
+      <input type="hidden" name="action" value="save_private_network_mode">
+      <input type="hidden" name="private_network_mode" value="{{ 'false' if private_network_mode else 'true' }}">
+      <button class="btn {{ 'btn-outline-primary' if private_network_mode else 'btn-primary' }}" type="submit">{{ 'Disable private mode' if private_network_mode else 'Enable private mode' }}</button>
+      <span class="small text-body-secondary">Current state: <strong>{{ 'Enabled' if private_network_mode else 'Disabled' }}</strong></span>
+    </form>
+    {% else %}<p class="mb-0">Current state: <strong>{{ 'Enabled' if private_network_mode else 'Disabled' }}</strong></p>{% endif %}
+  </div>
+</section>
 
 <section class="card shadow-sm mb-4">
   <div class="card-header bg-white py-3"><h2 class="h5 mb-0">Global IAX bind port</h2></div>
