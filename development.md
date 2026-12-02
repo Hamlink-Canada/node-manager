@@ -1,3 +1,6 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
 # Development
 
 This document covers local development and deployment of Asterisk Node Manager.
@@ -120,8 +123,7 @@ database migration. The upload format is described in
 
 Peer mappings are separate from network profiles. They can be managed in the
 web interface or with the CLI. For a package installation, use `sudo` and pass
-the installed settings file before the command. In a local checkout, use
-`--config node-manager.toml` instead:
+the installed settings file before the command:
 
 ```sh
 sudo astnode --config /etc/asterisk-node-manager/config.toml peers add NODE_ID HOST [--port PORT]
@@ -129,6 +131,22 @@ sudo astnode --config /etc/asterisk-node-manager/config.toml peers set EXISTING_
 sudo astnode --config /etc/asterisk-node-manager/config.toml peers delete NODE_ID
 sudo astnode --config /etc/asterisk-node-manager/config.toml peers list
 ```
+
+For local development, run the virtual environment's executable with the local
+settings file:
+
+```sh
+sudo .venv/bin/astnode --config node-manager.toml peers add NODE_ID HOST [--port PORT]
+sudo .venv/bin/astnode --config node-manager.toml peers set EXISTING_NODE_ID NODE_ID HOST [--port PORT]
+sudo .venv/bin/astnode --config node-manager.toml peers delete NODE_ID
+sudo .venv/bin/astnode --config node-manager.toml peers list
+```
+
+If the encryption key is supplied through `ASTNODE_SECURITY__ENCRYPTION_KEY`,
+`sudo` may remove it from the environment. Store the key in a protected TOML
+settings file, or use an environment policy approved for your system to pass
+that variable to `sudo`. Do not put the key directly in a command or an
+unprotected file.
 
 DNS-backed mappings refresh every five minutes by default. Set
 `peers.dns_refresh_interval` to change the interval. If a refresh fails, the
