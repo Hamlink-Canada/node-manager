@@ -694,3 +694,27 @@ def test_rpt_global_include_precedes_parent_and_custom_only_sections(database):
     assert "[zbase](!)" not in rendered
     assert "functions = 1" in rendered
     assert "duplex = 0" in rendered
+
+
+def test_ami_apply_marker_does_not_replace_an_imported_concrete_account(database):
+    sessions = session_factory(database)
+    with sessions.begin() as session:
+        session.add_all([
+            Setting(key="ami_apply_pending", value='{"generation": 12}'),
+            CustomValue(file_name="manager.conf", section="shared(!)", key="read", value="system"),
+            CustomValue(file_name="manager.conf", section="__node_manager_apply_12(shared)",
+                        key="secret", value="existing-secret", secret=True),
+            CustomLine(file_name="manager.conf", section="__node_manager_apply_12_",
+                       content="; reserved by an imported section", line_number=1),
+        ])
+
+    values, preserved = parse_config("manager.conf", render_database(database)["manager.conf"].decode())
+
+    assert values["__node_manager_apply_12"]["read"] == "system"
+    assert values["__node_manager_apply_12"]["secret"] == "existing-secret"
+    assert "; reserved by an imported section" in preserved["__node_manager_apply_12_"]
+    marker = "__node_manager_apply_12__"
+    assert values[marker] == {"secret": "node-manager-12", "read": "none", "write": "none"}
+    assert [line for line in preserved[marker] if line.startswith("deny")] == [
+        "deny = 0.0.0.0/0.0.0.0", "deny = ::/0",
+    ]

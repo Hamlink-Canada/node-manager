@@ -2247,3 +2247,69 @@ def test_blocklist_pending_is_kept_when_astdb_readback_does_not_match(database, 
             assert db.get(Setting, "denylist_pending:4321:12345") is not None
     finally:
         _dispose(sessions, database)
+
+
+def test_private_network_toggle_restores_dns_lookup_without_recreating_profile(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    with sessions.begin() as db:
+        profile = db.scalar(select(Network).where(Network.stable_key == "allstarlink"))
+        profile.node_lookup_method = "dns"
+        profile.dns_node_domain = "private-mode-test.example.net"
+        db.add(Node(node_number=4321, name="Test node", rxchannel="Local/pseudo"))
+    rpt = settings.demo_output_directory / "rpt.conf"
+
+    enabled = client.post("/settings", data={
+        "action": "save_private_network_mode", "private_network_mode": "true",
+    }, follow_redirects=True)
+    assert enabled.status_code == 200
+    assert b"Disable private mode" in enabled.data
+    assert "private-mode-test.example.net" not in rpt.read_text()
+    with sessions() as db:
+        assert db.get(Setting, "private_network_mode").value == "true"
+
+    disabled = client.post("/settings", data={
+        "action": "save_private_network_mode", "private_network_mode": "false",
+    }, follow_redirects=True)
+    assert disabled.status_code == 200
+    assert b"Enable private mode" in disabled.data
+    assert "dns_node_domain = private-mode-test.example.net" in rpt.read_text()
+    with sessions() as db:
+        assert db.get(Setting, "private_network_mode").value == "false"
+
+
+@pytest.mark.parametrize(("readback", "confirmed"), [
+    ("Value: blocked", False),
+    ("Database entry not found.", True),
+    ("No such entry", True),
+])
+def test_blocklist_delete_requires_absence_in_astdb(database, monkeypatch, readback, confirmed):
+    from asterisk_node_manager import web
+
+    key = "denylist_pending:4321:12345"
+    sessions = session_factory(database)
+    with sessions.begin() as db:
+        db.add(Setting(key=key, value='{"action": "delete"}'))
+    commands = []
+
+    class FakeAsteriskSocket:
+        def __init__(self, _path):
+            pass
+
+        def run(self, command):
+            commands.append(command)
+            return readback if command == "database get denylist 4321/12345" else "Deleted"
+
+    monkeypatch.setattr(web, "AsteriskSocket", FakeAsteriskSocket)
+
+    error = web._apply_blocklist_change(database, Path("unused"), False, 4321, "12345", "delete")
+
+    assert commands == ["database del denylist 4321/12345", "database get denylist 4321/12345"]
+    assert (error is None) == confirmed
+    with sessions() as db:
+        assert (db.get(Setting, key) is None) == confirmed

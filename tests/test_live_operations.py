@@ -1,6 +1,7 @@
 from pathlib import Path
 import socket
 import time
+import pytest
 
 from asterisk_node_manager.live_operations.base import AsteriskSocket, OperationContext, OperationError
 from asterisk_node_manager.live_operations.queries import (
@@ -578,3 +579,29 @@ def test_task_cache_trims_total_records_but_preserves_active_work():
     assert len(tasks._tasks) == 500
     assert tasks._tasks["running"]["status"] == "running"
     assert tasks._tasks["queued"]["status"] == "queued"
+
+
+@pytest.mark.parametrize("demo_mode", [False, True], ids=["live", "demo"])
+def test_manager_reload_retains_ami_generation_and_dispatches_only_manager_command(
+        monkeypatch, demo_mode):
+    cli = RecordingCLI({"manager reload": ""})
+    monkeypatch.setattr(registry, "AsteriskSocket", lambda _path: cli)
+    tasks = LiveTaskQueue(Path("unused"), demo_mode=demo_mode)
+
+    queued = tasks.submit_control("operator", "reload_manager", None, ami_apply_generation=17)
+    for _ in range(200):
+        result = tasks.get(queued["task_id"], "operator")
+        if result["status"] in {"succeeded", "failed"}:
+            break
+        time.sleep(0.005)
+
+    assert result["status"] == "succeeded"
+    assert result["ami_apply_generation"] == 17
+    assert result["apply_generation"] is None
+    if demo_mode:
+        assert result["result"]["simulated"] is True
+        assert cli.commands == []
+    else:
+        assert result["result"] == {"output": ""}
+        assert cli.commands == ["manager reload"]
+        assert cli.options == [{"allow_empty_response": True}]
