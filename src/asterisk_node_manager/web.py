@@ -31,6 +31,7 @@ from sqlalchemy import delete, func, select, update
 from waitress import serve
 from werkzeug.exceptions import HTTPException
 
+from .blocklists import blocklist_state, queue_blocklist_reconciliation
 from .config import Settings, load_settings
 from .encryption import (configure_encryption_key, has_encryption_key,
                          require_encryption_key, validate_database_encryption)
@@ -105,6 +106,19 @@ PRIVATE_NETWORK_SETTING = "private_network_mode"
 AMI_ACL_GENERATED_LINE = 10**6
 AMI_ACL_GENERATED_MARKER = "; node-manager-managed-ami-source-acl"
 AMI_DEFAULT_DENIES = ("deny = 0.0.0.0/0.0.0.0", "deny = ::/0")
+
+
+def _ami_enabled(value: str) -> bool:
+    return value.strip().casefold() in {"yes", "true", "1", "on"}
+
+
+def _normalize_ami_permissions(value: str) -> set[str]:
+    selected = {part.strip().casefold() for part in value.split(",") if part.strip()}
+    if not selected or selected <= {"none", "<none>"}:
+        return set()
+    if "all" in selected:
+        return set(AMI_PERMISSION_DETAILS) - {"all"}
+    return selected
 
 
 def _apply_usb_assignment_change(db, node: Node, values: dict[str, str], form,
@@ -390,12 +404,10 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
         # _ami_accounts uses the same inheritance expansion as the generator,
         # so these are the concrete sections that manager.conf will contain.
         expected_users = {str(account["username"]).lower() for account in accounts}
-        existing_sections = set(_manager_values(db))
-        existing_sections.update(db.scalars(select(CustomLine.section).where(
-            CustomLine.file_name == "manager.conf", CustomLine.is_deleted.is_(False))))
-        expected_users.add(ami_apply_marker_section(generation, existing_sections).lower())
+        expected_users.add(ami_apply_marker_section(
+            generation, _expanded_manager_sections(db)).lower())
         general = _manager_values(db).get("general", {})
-        expected_enabled = general.get("enabled", "yes").strip().lower() in {"yes", "true", "1", "on"}
+        expected_enabled = _ami_enabled(general.get("enabled", "yes"))
         expected_address = general.get("bindaddr", "127.0.0.1").strip()
         expected_port = general.get("port", "5038").strip()
 
@@ -485,13 +497,9 @@ def _ami_runtime_matches(database, asterisk_socket: Path, generation: int | None
         secret = user_values.get("secret")
         if read_permissions is None or write_permissions is None or secret is None:
             return False
-        normalize_permissions = lambda value: {
-            part.strip().lower() for part in value.split(",")
-            if part.strip() and part.strip().lower() != "<none>"
-        }
-        if normalize_permissions(read_permissions) != account["read_permissions"]:
+        if _normalize_ami_permissions(read_permissions) != account["read_permissions"]:
             return False
-        if normalize_permissions(write_permissions) != account["write_permissions"]:
+        if _normalize_ami_permissions(write_permissions) != account["write_permissions"]:
             return False
         if bool(account["has_secret"]) != (secret.strip().lower() == "<set>"):
             return False
@@ -609,15 +617,7 @@ def _manager_values(db) -> dict[str, dict[str, str]]:
     return values
 
 
-def _ami_accounts(db) -> list[dict[str, object]]:
-    def permissions(value: str) -> set[str]:
-        selected = {part.strip().lower() for part in value.split(",") if part.strip()}
-        if selected == {"none"}:
-            return set()
-        if selected == {"all"}:
-            return set(AMI_PERMISSION_DETAILS) - {"all"}
-        return selected
-
+def _manager_config_rows(db) -> tuple[list, list]:
     merged = {}
     for row in db.scalars(select(ConfigValue).where(ConfigValue.file_name == "manager.conf")):
         merged[(row.section, row.key)] = row
@@ -630,6 +630,35 @@ def _ami_accounts(db) -> list[dict[str, object]]:
         CustomLine.file_name == "manager.conf", CustomLine.is_deleted.is_(False))))
     custom = [SimpleNamespace(section=row.section, content=row.content,
                               line_number=row.line_number) for row in custom_rows]
+    return values, custom
+
+
+def _expanded_manager_sections(db) -> set[str]:
+    values, custom = _manager_config_rows(db)
+    values, custom = _expand_asterisk_templates(values, custom)
+    return {row.section for row in [*values, *custom] if row.section}
+
+
+def _ami_account_source_sections(sections: set[str]) -> dict[str, set[str]]:
+    templates = {section[:-3] for section in sections if section.endswith("(!)")}
+    consumed_templates = {
+        match.group(2) for section in sections
+        if (match := re.fullmatch(r"(.+)\(([^()]*)\)", section))
+        and match.group(2) in templates
+    }
+    sources: dict[str, set[str]] = {}
+    for section in sections:
+        if section.endswith("(!)") and section[:-3] in consumed_templates:
+            continue
+        concrete = re.sub(r"\([^()]*\)$", "", section)
+        sources.setdefault(concrete, set()).add(section)
+    return sources
+
+
+def _ami_accounts(db) -> list[dict[str, object]]:
+    values, custom = _manager_config_rows(db)
+    raw_sections = {row.section for row in [*values, *custom] if row.section}
+    source_sections = _ami_account_source_sections(raw_sections)
     values, custom = _expand_asterisk_templates(values, custom)
     permits_by_section: dict[str, list[str]] = {}
     for line in custom:
@@ -650,15 +679,19 @@ def _ami_accounts(db) -> list[dict[str, object]]:
         permits = permits_by_section.get(username, [])
         if not permits and values.get("permit"):
             permits = [values["permit"]]
+        account_sources = source_sections.get(username, {username})
+        source_section = username if username in account_sources else sorted(account_sources)[0]
         accounts.append({
             "username": username,
+            "source_section": source_section,
+            "source_sections": account_sources,
             "read": values.get("read", ""),
             "write": values.get("write", ""),
             "permit": "\n".join(permits),
             "permits": permits,
             "has_secret": bool(values.get("secret")),
-            "read_permissions": permissions(values.get("read", "")),
-            "write_permissions": permissions(values.get("write", "")),
+            "read_permissions": _normalize_ami_permissions(values.get("read", "")),
+            "write_permissions": _normalize_ami_permissions(values.get("write", "")),
         })
     return accounts
 
@@ -742,13 +775,15 @@ def _regenerate_ami_or_503(settings: Settings) -> None:
         abort(503, f"AMI configuration change was rolled back because file generation failed: {exc}.")
 
 
-def _remove_manager_account(db, username: str) -> None:
+def _remove_manager_account(db, source_sections: set[str]) -> None:
+    if not source_sections:
+        return
     db.execute(delete(CustomValue).where(
-        CustomValue.file_name == "manager.conf", CustomValue.section == username))
+        CustomValue.file_name == "manager.conf", CustomValue.section.in_(source_sections)))
     db.execute(delete(ConfigValue).where(
-        ConfigValue.file_name == "manager.conf", ConfigValue.section == username))
+        ConfigValue.file_name == "manager.conf", ConfigValue.section.in_(source_sections)))
     db.execute(delete(CustomLine).where(
-        CustomLine.file_name == "manager.conf", CustomLine.section == username))
+        CustomLine.file_name == "manager.conf", CustomLine.section.in_(source_sections)))
 
 
 def _asterisk_available(asterisk_socket: Path) -> bool:
@@ -1358,7 +1393,7 @@ def create_app(settings: Settings | None = None) -> Flask:
             pending_row = db.get(Setting, AMI_APPLY_PENDING_KEY)
         bindaddr = general.get("bindaddr", "127.0.0.1")
         try:
-            listener_enabled = general.get("enabled", "yes").lower() == "yes"
+            listener_enabled = _ami_enabled(general.get("enabled", "yes"))
             remote_listener = listener_enabled and not ipaddress.ip_address(bindaddr).is_loopback
         except ValueError:
             remote_listener = True
@@ -1368,7 +1403,7 @@ def create_app(settings: Settings | None = None) -> Flask:
                                       for value in account["permits"])]
         page = render_template(
             "ami-accounts.html", accounts=accounts, bindaddr=bindaddr,
-            port=general.get("port", "5038"), enabled=general.get("enabled", "yes").lower() == "yes",
+            port=general.get("port", "5038"), enabled=_ami_enabled(general.get("enabled", "yes")),
             permissions=AMI_PERMISSIONS, permission_details=AMI_PERMISSION_DETAILS,
             remote_listener=remote_listener, unrestricted_accounts=unrestricted_accounts,
             ami_pending=pending_row is not None,
@@ -1426,11 +1461,12 @@ def create_app(settings: Settings | None = None) -> Flask:
             manager = _manager_values(db)
             general = manager.get("general", {})
             try:
-                remote_listener = (general.get("enabled", "yes").lower() == "yes"
+                remote_listener = (_ami_enabled(general.get("enabled", "yes"))
                                    and not ipaddress.ip_address(
                                        general.get("bindaddr", "127.0.0.1")).is_loopback)
             except ValueError:
                 remote_listener = True
+        source_section = existing["source_section"] if existing is not None else username
         if create and any(existing_username.lower() == username.lower() for existing_username in current):
             abort(409, "An AMI account with this username already exists.")
         if not create and existing is None:
@@ -1451,10 +1487,10 @@ def create_app(settings: Settings | None = None) -> Flask:
         password = secrets.token_urlsafe(32) if rotate else None
         with sessions.begin() as db:
             if rotate and password:
-                _set_manager_value(db, username, "secret", password)
-            _set_manager_value(db, username, "read", ",".join(selected_read) or "none")
-            _set_manager_value(db, username, "write", ",".join(selected_write) or "none")
-            _replace_ami_source_acl(db, username, normalized_permits)
+                _set_manager_value(db, source_section, "secret", password)
+            _set_manager_value(db, source_section, "read", ",".join(selected_read) or "none")
+            _set_manager_value(db, source_section, "write", ",".join(selected_write) or "none")
+            _replace_ami_source_acl(db, source_section, normalized_permits)
             _mark_ami_apply_pending(db)
             action = "Created" if create else "Updated"
             _record_change(db, current_user() or "", f"{action} AMI account {username}",
@@ -1482,9 +1518,11 @@ def create_app(settings: Settings | None = None) -> Flask:
         if not _valid_ami_username(username):
             abort(400)
         with sessions.begin() as db:
-            if username not in {account["username"] for account in _ami_accounts(db)}:
+            account = next((account for account in _ami_accounts(db)
+                            if account["username"] == username), None)
+            if account is None:
                 abort(404)
-            _remove_manager_account(db, username)
+            _remove_manager_account(db, account["source_sections"])
             _mark_ami_apply_pending(db)
             _record_change(db, current_user() or "", f"Deleted AMI account {username}",
                            {"record": "ami_account", "username": username,
@@ -2417,9 +2455,11 @@ def create_app(settings: Settings | None = None) -> Flask:
         previous = _sqlite_snapshot(settings.database) if database_exists(settings.database) else None
         previous_pending_state = _pending_apply_state(settings.database)
         with sessions() as db:
+            previous_blocklists, previous_blocklist_pending = blocklist_state(db)
             current_generation_row = db.get(Setting, APPLY_GENERATION_KEY)
             current_bind_port = effective_iax_bind_port(db)
             current_generation = int(current_generation_row.value) if current_generation_row else 0
+        blocklist_reconciliation = []
         try:
             try:
                 with sqlite3.connect(f"file:{temp_path}?mode=ro", uri=True) as conn:
@@ -2442,6 +2482,8 @@ def create_app(settings: Settings | None = None) -> Flask:
             try:
                 upgrade_database(settings.database)
                 with sessions.begin() as db:
+                    blocklist_reconciliation = queue_blocklist_reconciliation(
+                        db, previous_blocklists, previous_blocklist_pending)
                     restored_bind_port = effective_iax_bind_port(db)
                     restored_generation = db.get(Setting, APPLY_GENERATION_KEY)
                     if restored_generation is None:
@@ -2463,6 +2505,17 @@ def create_app(settings: Settings | None = None) -> Flask:
             temp_path.unlink(missing_ok=True)
             if previous is not None:
                 previous.unlink(missing_ok=True)
+        blocklist_failures = []
+        for node_number, remote_node_id, action in blocklist_reconciliation:
+            apply_error = apply_blocklist_change(node_number, remote_node_id, action)
+            if apply_error:
+                blocklist_failures.append(f"{node_number}/{remote_node_id}: {apply_error}")
+        if blocklist_failures:
+            flash("The database was restored, but some blocklist changes are still waiting for Asterisk: "
+                  + "; ".join(blocklist_failures), "warning")
+        elif blocklist_reconciliation:
+            flash(f"Restored {len(blocklist_reconciliation)} blocklist change(s) and applied them to Asterisk.",
+                  "success")
         return redirect(url_for("index"))
 
     @app.get("/health")

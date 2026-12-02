@@ -14,6 +14,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from .blocklists import blocklist_state, queue_blocklist_reconciliation
 from .config import load_settings
 from .encryption import require_encryption_key
 from .database import (database_write_lock, restore_sqlite_snapshot, session_factory,
@@ -118,8 +119,14 @@ def main() -> int:
             print(f"Not a valid Asterisk Node Manager backup: {args.path}", file=sys.stderr)
             return 2
         settings.database.parent.mkdir(parents=True, exist_ok=True)
+        blocklist_reconciliation = []
         with database_write_lock(settings.database):
             previous = sqlite_snapshot(settings.database) if settings.database.exists() else None
+            if previous is not None:
+                with session_factory(settings.database)() as db:
+                    previous_blocklists, previous_blocklist_pending = blocklist_state(db)
+            else:
+                previous_blocklists, previous_blocklist_pending = {}, set()
             fd, temp_name = tempfile.mkstemp(prefix=".node-manager-restore-", suffix=".sqlite3",
                                              dir=settings.database.parent)
             os.close(fd)
@@ -146,6 +153,9 @@ def main() -> int:
                         os.chmod(restored, 0o640)
                 os.replace(restored, settings.database)
                 upgrade_database(settings.database)
+                with session_factory(settings.database).begin() as db:
+                    blocklist_reconciliation = queue_blocklist_reconciliation(
+                        db, previous_blocklists, previous_blocklist_pending)
                 from .generate import render_database
                 from .writer import _replace_files
                 _replace_files(settings.asterisk_directory, render_database(
@@ -162,6 +172,8 @@ def main() -> int:
                     previous.unlink(missing_ok=True)
                 restored.unlink(missing_ok=True)
         print(f"Database restored from {args.path} and configuration regenerated")
+        if blocklist_reconciliation:
+            print(f"{len(blocklist_reconciliation)} blocklist change(s) are pending Asterisk reconciliation")
         return 0
     if args.command == "writers":
         if args.action == "list":

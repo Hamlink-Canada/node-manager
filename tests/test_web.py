@@ -1016,6 +1016,37 @@ def test_web_database_backup_and_restore_reverts_later_changes(tmp_path):
         _dispose(sessions, settings.database)
 
 
+def test_backup_restore_queues_blocklist_changes_from_restored_database(tmp_path, monkeypatch):
+    from asterisk_node_manager import web
+
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(Setting(key="denylist:1000", value=json.dumps({"1234": "blocked before backup"})))
+        backup = client.get("/backup")
+        assert backup.status_code == 200
+        with sessions.begin() as db:
+            db.get(Setting, "denylist:1000").value = "{}"
+
+        monkeypatch.setattr(web, "_apply_blocklist_change",
+                            lambda *_args, **_kwargs: "simulated Asterisk outage")
+        restored = client.post("/restore", data={
+            "database": (BytesIO(backup.data), "backup.sqlite3")
+        }, content_type="multipart/form-data")
+        assert restored.status_code == 302
+        with sessions() as db:
+            pending = db.get(Setting, "denylist_pending:1000:1234")
+            assert pending is not None and pending.value == '{"action": "put"}'
+    finally:
+        _dispose(sessions, settings.database)
+
+
 def test_restore_keeps_existing_restart_requirement_when_ports_match(tmp_path):
     settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
                         demo_output_directory=tmp_path / "generated")
@@ -1797,6 +1828,84 @@ def test_ami_accounts_are_remote_capable_and_secrets_are_shown_once(tmp_path):
     assert "deny = ::/0" not in remote_client_section
 
 
+def test_ami_permission_normalization_expands_all_consistently():
+    from asterisk_node_manager.web import AMI_PERMISSION_DETAILS, _normalize_ami_permissions
+
+    all_permissions = set(AMI_PERMISSION_DETAILS) - {"all"}
+    assert _normalize_ami_permissions("all") == all_permissions
+    assert _normalize_ami_permissions("all,command") == all_permissions
+    assert _normalize_ami_permissions("<none>") == set()
+
+
+def test_ami_account_mutations_keep_inherited_source_section_identity(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="read",
+                               value="system", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="defaults(!)", key="write",
+                               value="none", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="client(defaults)", key="secret",
+                               value="secret", secret=True))
+
+        updated = client.post("/ami/accounts/client", data={"read": ["call"], "write": ["command"]})
+        assert updated.status_code == 302
+        with sessions() as db:
+            assert db.scalar(select(CustomValue.value).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "client(defaults)",
+                CustomValue.key == "read")) == "call"
+            assert db.scalar(select(CustomValue.value).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "client(defaults)",
+                CustomValue.key == "write")) == "command"
+            assert db.scalar(select(CustomValue.value).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "defaults(!)",
+                CustomValue.key == "read")) == "system"
+
+        deleted = client.post("/ami/accounts/client/delete")
+        assert deleted.status_code == 302
+        with sessions() as db:
+            assert db.scalar(select(CustomValue.id).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "defaults(!)")) is not None
+            assert db.scalar(select(CustomValue.id).where(
+                CustomValue.file_name == "manager.conf", CustomValue.section == "client(defaults)")) is None
+        assert "[client]" not in (settings.demo_output_directory / "manager.conf").read_text()
+    finally:
+        _dispose(sessions, settings.database)
+
+
+def test_ami_true_remote_listener_requires_a_source_network(tmp_path):
+    settings = Settings(database=f":memory:{tmp_path.name}", demo_mode=True,
+                        demo_output_directory=tmp_path / "generated")
+    app = create_app(settings)
+    app.config.update(TESTING=True)
+    client = app.test_client()
+    client.post("/login")
+    sessions = session_factory(settings.database)
+    try:
+        with sessions.begin() as db:
+            db.add(CustomValue(file_name="manager.conf", section="general", key="enabled",
+                               value=" true ", secret=False))
+            db.add(CustomValue(file_name="manager.conf", section="general", key="bindaddr",
+                               value="192.0.2.10", secret=False))
+        response = client.post("/ami/accounts", data={
+            "username": "remote-client", "read": ["system"],
+        })
+        assert response.status_code == 400
+        allowed = client.post("/ami/accounts", data={
+            "username": "remote-client", "read": ["system"],
+            "permit": "192.0.2.0/24",
+        })
+        assert allowed.status_code == 200
+    finally:
+        _dispose(sessions, settings.database)
+
+
 def test_ami_reload_only_clears_the_generation_it_captured(tmp_path):
     from asterisk_node_manager.web import _acknowledge_ami_apply, _mark_ami_apply_pending
 
@@ -1838,6 +1947,10 @@ def test_ami_pending_is_acknowledged_only_when_runtime_readback_matches(tmp_path
                                value="none", secret=False))
             db.add(CustomValue(file_name="manager.conf", section="remote-client(defaults)", key="secret",
                                value="secret", secret=True))
+            db.add(CustomLine(file_name="manager.conf", section="__node_manager_apply_1(!)",
+                              line_number=1, content="; consumed marker-name template", is_default=False))
+            db.add(CustomLine(file_name="manager.conf", section="marker-child(__node_manager_apply_1)",
+                              line_number=1, content="; concrete child", is_default=False))
             _mark_ami_apply_pending(db)
         settings_output = "Manager (AMI): yes\nTCP Bindaddress: 127.0.0.1:5038\n"
         users_output = "\nusername\n--------\nremote-client\n-------------------\n1 manager users configured.\n"
