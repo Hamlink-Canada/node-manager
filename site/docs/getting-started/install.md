@@ -42,7 +42,13 @@ sudo astnode --config /etc/asterisk-node-manager/config.toml import /etc/asteris
 ```
 
 The import reads `.conf` files; it does not import AstDB. Keep your backup in
-case you need to restore the original files.
+case you need to restore the original files. The app saves the imported settings
+to its database before it regenerates the Asterisk files. If the command reports
+an error, keep both Node Manager services stopped and do not repeat `--commit`.
+The app attempts to restore the previous files if regeneration fails. If you
+need to abandon the import, restore the app database and `/etc/asterisk` from
+matching backups; restoring the Asterisk files alone does not undo the saved
+import.
 
 ## 2. Allow your account to make changes
 
