@@ -1,0 +1,10 @@
+.md-typeset .admonition.warning {
+  border-left: 0.3rem solid #e6a700;
+  padding: 0.8rem 1rem;
+  background: #fff8e5;
+  color: #382e10;
+}
+
+.md-typeset .admonition.warning > .admonition-title {
+  background: #ffefbd;
+}

@@ -1,8 +1,10 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-docs/
 build/
 dist/
+site/public/
 *.egg-info/
 *.sqlite3
 node-manager.toml

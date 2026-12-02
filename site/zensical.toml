@@ -1,0 +1,49 @@
+[project]
+site_name = "Asterisk Node Manager"
+site_description = "Guides for installing and managing apt_rpt repeater nodes"
+site_url = "https://hamlink-canada.github.io/node-manager/"
+docs_dir = "docs"
+site_dir = "public"
+extra_css = ["assets/stylesheets/extra.css"]
+nav = [
+  { "Home" = "index.md" },
+  { "Get started" = [
+    { "Install and sign in" = "getting-started/install.md" },
+    { "Set up your first node" = "getting-started/first-node.md" },
+  ] },
+  { "Guides" = [
+    { "Node settings" = "guides/node-settings.md" },
+    { "Radio devices and tuning" = "guides/radio-devices.md" },
+    { "Networks and peer connections" = "guides/networks-and-peers.md" },
+    { "Apply and review changes" = "guides/changes.md" },
+    { "Diagnostics and backups" = "guides/diagnostics-and-backups.md" },
+  ] },
+  { "Reference" = [
+    { "Application settings" = "reference/settings.md" },
+    { "Terms used in the app" = "reference/terms.md" },
+  ] },
+  { "Developers" = "developers.md" },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "navigation.sections",
+  "navigation.top",
+  "search.suggest",
+  "search.highlight",
+]
+
+[project.theme.palette]
+scheme = "default"
+primary = "blue grey"
+accent = "deep orange"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+tables = {}
+
+[project.markdown_extensions.toc]
+permalink = true
+
