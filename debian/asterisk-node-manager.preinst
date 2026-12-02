@@ -1,0 +1,21 @@
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+Failed to create stream fd: Operation not permitted
+#!/bin/sh
+set -e
+
+if [ "$1" = upgrade ]; then
+  state_file=/run/asterisk-node-manager-upgrade-active-units
+  umask 077
+  : > "$state_file"
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in asterisk-node-manager-writer.socket asterisk-node-manager.service; do
+      if systemctl is-active --quiet "$unit"; then
+        printf '%s\n' "$unit" >> "$state_file"
+      fi
+    done
+  fi
+fi
+
+#DEBHELPER#
+exit 0
