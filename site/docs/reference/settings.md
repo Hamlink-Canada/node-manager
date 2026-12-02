@@ -59,11 +59,12 @@ default address. From your workstation, run:
 ssh -L 8765:127.0.0.1:8765 YOUR_USERNAME@ASTERISK_HOST
 ```
 
-Keep the connection open and visit <http://127.0.0.1:8765> on your workstation.
-Replace the placeholders with your Linux username and the Asterisk computer's
-host name or address. SSH encrypts the connection between the two computers.
-Anyone who can reach the app through that tunnel still needs a valid Linux
-account to sign in.
+If you changed `web.port`, replace the last `8765` in the command with that
+port number. Keep the connection open and visit <http://127.0.0.1:8765> on your
+workstation. Replace the placeholders with your Linux username and the Asterisk
+computer's host name or address. SSH encrypts the connection between the two
+computers. Anyone who can reach the app through that tunnel still needs a valid
+Linux account to sign in.
 
 ## Networks and peer connections
 
@@ -90,6 +91,7 @@ contain the key.
 ## Settings at a glance
 
 The package creates the file with secure defaults for a local installation.
-Most people can use Node Manager without changing it. The main reasons to edit
-this file are to open the app on a trusted local network or to enable network
-profile features.
+Most people can use Node Manager without changing it. Change the web settings
+only when you understand the access and security effects. To connect from
+another computer, use the SSH tunnel described above. Network profile options
+are explained in the [network guide](../guides/networks-and-peers.md).
