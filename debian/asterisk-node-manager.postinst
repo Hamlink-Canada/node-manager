@@ -203,15 +203,19 @@ restore_active_units() {
 case "$1" in
   configure)
     if [ -n "${2:-}" ]; then
-      restore_active_units /run/asterisk-node-manager-upgrade-active-units
+      restore_active_units /var/lib/asterisk-node-manager/.maintainer-state/upgrade-active-units
+      restore_active_units /var/lib/asterisk-node-manager/.maintainer-state/deconfigure-active-units
     fi
-    restore_active_units /run/asterisk-node-manager-deconfigure-active-units
     ;;
   abort-upgrade)
-    restore_active_units /run/asterisk-node-manager-upgrade-active-units
+    restore_active_units /var/lib/asterisk-node-manager/.maintainer-state/upgrade-active-units
     ;;
   abort-deconfigure)
-    restore_active_units /run/asterisk-node-manager-deconfigure-active-units
+    restore_active_units /var/lib/asterisk-node-manager/.maintainer-state/deconfigure-active-units
+    ;;
+  abort-remove)
+    restore_active_units /var/lib/asterisk-node-manager/.maintainer-state/remove-active-units
+    restore_active_units /var/lib/asterisk-node-manager/.maintainer-state/deconfigure-active-units
     ;;
 esac
 

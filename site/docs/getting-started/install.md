@@ -56,8 +56,17 @@ to its database before it regenerates the Asterisk files. If the command reports
 an error, keep both Node Manager services stopped and do not repeat `--commit`.
 The app attempts to restore the previous files if regeneration fails. If you
 need to abandon the import, restore the app database and `/etc/asterisk` from
-matching backups; restoring the Asterisk files alone does not undo the saved
-import.
+matching backups in this order. First restore the database:
+
+```sh
+sudo astnode --config /etc/asterisk-node-manager/config.toml restore /root/node-manager-before-import.sqlite3
+```
+
+The restore command regenerates managed Asterisk files. After it finishes,
+restore `/etc/asterisk` from your backup so the original files replace the
+generated ones. Keep Node Manager's services stopped until you have imported
+the restored Asterisk settings; otherwise its writer can replace those files
+with settings from the database.
 
 ## 2. Allow your account to make changes
 
