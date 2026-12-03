@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  remove|purge)
+    state_dir=/var/lib/asterisk-node-manager/.maintainer-state
+    rm -f \
+      "$state_dir/upgrade-active-units" \
+      "$state_dir/deconfigure-active-units" \
+      "$state_dir/remove-active-units" \
+      "$state_dir"/.upgrade-active-units.* \
+      "$state_dir"/.deconfigure-active-units.* \
+      "$state_dir"/.remove-active-units.*
+    rmdir "$state_dir" 2>/dev/null || true
+    ;;
+esac
+
+#DEBHELPER#
+exit 0

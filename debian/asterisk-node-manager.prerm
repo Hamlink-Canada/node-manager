@@ -1,0 +1,43 @@
+#!/bin/sh
+set -e
+
+record_active_units() {
+  state_file=$1
+  state_dir=${state_file%/*}
+  install -d -o root -g root -m 0700 "$state_dir"
+  [ -e "$state_file" ] && return 0
+
+  umask 077
+  temp_file=$(mktemp "$state_file.XXXXXX")
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in asterisk-node-manager-writer.socket asterisk-node-manager.service; do
+      if systemctl is-active --quiet "$unit"; then
+        printf '%s\n' "$unit" >> "$temp_file"
+      fi
+    done
+  fi
+
+  if [ -e "$state_file" ]; then
+    rm -f "$temp_file"
+  else
+    mv "$temp_file" "$state_file"
+  fi
+}
+
+case "$1" in
+  deconfigure)
+    record_active_units /var/lib/asterisk-node-manager/.maintainer-state/deconfigure-active-units
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+      deb-systemd-invoke stop asterisk-node-manager.service asterisk-node-manager-writer.socket || true
+    fi
+    ;;
+  remove)
+    record_active_units /var/lib/asterisk-node-manager/.maintainer-state/remove-active-units
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+      deb-systemd-invoke stop asterisk-node-manager.service asterisk-node-manager-writer.socket || true
+    fi
+    ;;
+esac
+
+#DEBHELPER#
+exit 0
